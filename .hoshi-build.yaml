@@ -1,0 +1,15 @@
+# hoshi-build configuration. Use `hoshi` for check, build, test, and plugin tasks.
+name: hoshi-flow
+type: npm
+output: dist/
+
+test:
+  scripts: [typecheck, build, test]
+
+commands:
+  install-plugins:
+    description: 安裝並註冊 Antigravity 與 Codex 雙端外掛
+    run: [npm, run, install:plugins]
+  smoke:
+    description: 執行本機 Codex App Server 端對端聯調驗證
+    run: [npm, run, smoke:codex]

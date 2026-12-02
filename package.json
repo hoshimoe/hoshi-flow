@@ -1,0 +1,31 @@
+{
+  "name": "hoshi-flow",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Cross-agent workflow orchestration and bidirectional MCP App console (Antigravity / Codex / Claude)",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hoshimoe/hoshi-flow.git"
+  },
+  "homepage": "https://github.com/hoshimoe/hoshi-flow#readme",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "test": "vitest run",
+    "install:plugins": "node scripts/install-plugins.mjs",
+    "smoke:codex": "node scripts/smoke-test-codex.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.7.5",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}

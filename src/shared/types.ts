@@ -1,0 +1,294 @@
+// Shared domain types for the bidirectional AGY (Gemini) <-> Codex MCP App Bridge.
+
+export type SessionRole = "dev" | "review" | "test";
+
+export type UiLocale = "zh-TW" | "zh-CN" | "en" | "ja";
+
+export type SessionPlatform = "codex" | "agy";
+
+export type HandoffAction = "handoff" | "resume" | "review";
+
+export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
+
+export type ApprovalPolicy = "on-request" | "untrusted" | "never";
+
+export type ApprovalsReviewer = "auto_review" | "user" | "guardian_subagent";
+
+export type ReasoningEffort =
+  | "none"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "ultra";
+
+export type SendMode = "auto" | "start" | "resume" | "steer" | "review";
+
+export type TurnStatus = "idle" | "inProgress" | "completed" | "interrupted" | "failed";
+
+export interface RolePreset {
+  role: SessionRole;
+  label: string;
+  shortLabel: string;
+  description: string;
+  model: string;
+  defaultEffort: ReasoningEffort;
+  sandbox: SandboxMode;
+  approvalPolicy: ApprovalPolicy;
+  approvalsReviewer: ApprovalsReviewer;
+  developerInstructions: string;
+}
+
+export interface RoleResolvedConfig {
+  role?: SessionRole;
+  model: string;
+  effort: ReasoningEffort;
+  sandbox: SandboxMode;
+  approvalPolicy: ApprovalPolicy;
+  approvalsReviewer: ApprovalsReviewer;
+  developerInstructions: string;
+}
+
+export interface RoleDefaultOverride {
+  model?: string;
+  effort?: ReasoningEffort;
+  sandbox?: SandboxMode;
+}
+
+export type BridgeMessageDirection = "codex_to_agy" | "agy_to_codex";
+
+export type BridgeMessageSource = "dynamic_tool" | "reverse_mcp" | "orchestrator";
+
+export type BridgeMessageKind =
+  | "progress"
+  | "finding"
+  | "blocker"
+  | "handoff"
+  | "completed"
+  | "question"
+  | "reply";
+
+export interface BridgeMessage {
+  id: string;
+  seq: number;
+  createdAt: string;
+  direction: BridgeMessageDirection;
+  source: BridgeMessageSource;
+  fromSessionId?: string;
+  role?: SessionRole;
+  kind: BridgeMessageKind;
+  title: string;
+  message: string;
+  files?: string[];
+  suggestedNextAction?: string;
+  requestId?: string;
+  read: boolean;
+}
+
+export type PendingRequestKind =
+  | "command_approval"
+  | "file_change_approval"
+  | "user_input"
+  | "orchestrator_question";
+
+export type PendingRequestSource = "app_server" | "dynamic_tool" | "reverse_mcp";
+
+export interface PendingRequest {
+  requestId: string;
+  sessionId?: string;
+  turnId?: string;
+  role?: SessionRole;
+  kind: PendingRequestKind;
+  source: PendingRequestSource;
+  summary: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
+  status: "pending" | "resolved" | "timed_out";
+  resolution?: Record<string, unknown>;
+  resolvedAt?: string;
+}
+
+export interface BridgeSessionMeta {
+  sessionId: string;
+  shortId: string;
+  role?: SessionRole;
+  roleLabel?: string;
+  isRoleBound: boolean;
+  handoffFrom?: string;
+  name: string | null;
+  preview: string;
+  cwd: string;
+  model: string | null;
+  effort?: ReasoningEffort | null;
+  sandbox?: SandboxMode | null;
+  status: string;
+  turnStatus: TurnStatus;
+  activeTurnId: string | null;
+  lastTurnId: string | null;
+  lastReplyPreview: string;
+  updatedAt: number;
+  createdAt?: number;
+  source: string;
+  archived: boolean;
+  loaded: boolean;
+  pendingRequestCount: number;
+  unreadInboxCount: number;
+}
+
+export interface AgyConversationMeta {
+  conversationId: string;
+  shortId: string;
+  title: string;
+  preview: string;
+  updatedAt: number;
+  runState?: string;
+  messageCount: number;
+}
+
+export interface SessionContextTurn {
+  turnId?: string;
+  user: string;
+  assistant: string;
+  files?: string[];
+  commands?: string[];
+}
+
+export interface SessionContextPacket {
+  platform: SessionPlatform;
+  sessionId: string;
+  shortId: string;
+  title: string;
+  role?: SessionRole;
+  cwd?: string | null;
+  model?: string | null;
+  archived?: boolean;
+  status?: string;
+  recentTurns: SessionContextTurn[];
+  modifiedFiles: string[];
+  recentInboxMessages: BridgeMessage[];
+  handoffSummaryText: string;
+}
+
+export interface CommandSummary {
+  id: string;
+  command: string;
+  cwd: string;
+  status: string;
+  exitCode: number | null;
+  durationMs: number | null;
+  outputPreview?: string;
+}
+
+export interface FileChangeSummary {
+  id: string;
+  status: string;
+  paths: string[];
+}
+
+export interface PlanStepSummary {
+  step: string;
+  status: string;
+}
+
+export interface SessionReplyResult {
+  sessionId: string;
+  role?: SessionRole;
+  turnId: string | null;
+  turnStatus: TurnStatus;
+  replyText: string;
+  streamingText?: string;
+  changedFiles: FileChangeSummary[];
+  commandsSummary: CommandSummary[];
+  plan: PlanStepSummary[];
+  diffPreview?: string;
+  error?: string | null;
+  pendingRequests: PendingRequest[];
+  inboxMessages: BridgeMessage[];
+  lastSeq: number;
+  timedOutWait?: boolean;
+  events?: Array<{ seq: number; timestamp: string; type: string; summary: string }>;
+}
+
+export interface SessionTranscriptTurn {
+  turnId: string;
+  status: string;
+  startedAt: number | null;
+  completedAt: number | null;
+  durationMs: number | null;
+  userMessages: string[];
+  agentMessages: string[];
+  commands: CommandSummary[];
+  fileChanges: FileChangeSummary[];
+  error: string | null;
+}
+
+export interface RuntimeEndpointInfo {
+  url: string;
+  port: number;
+  token: string;
+  pid: number;
+  startedAt: string;
+  codexBinary: string;
+  codexVersion: string;
+  dataDir: string;
+}
+
+export interface BridgeStateFile {
+  version: 1;
+  nextSeq: number;
+  roleBindings: Partial<Record<SessionRole, string>>;
+  sessionRoles: Record<
+    string,
+    {
+      role?: SessionRole;
+      customName?: string;
+      sandbox?: SandboxMode;
+      handoffFrom?: string;
+      updatedAt: number;
+    }
+  >;
+  inbox: BridgeMessage[];
+  pendingQuestions: Record<string, PendingRequest>;
+  modelDefaultEfforts: Record<string, ReasoningEffort>;
+  roleDefaults: Partial<Record<SessionRole, RoleDefaultOverride>>;
+  uiLocale?: UiLocale;
+}
+
+export interface CodexModelSummary {
+  id: string;
+  model: string;
+  displayName: string;
+  isDefault: boolean;
+  supportedReasoningEfforts: string[];
+  defaultReasoningEffort: string | null;
+}
+
+export interface DashboardSnapshot {
+  generatedAt: string;
+  bridgeStatus: {
+    connected: boolean;
+    codexBinary: string | null;
+    codexVersion: string | null;
+    appServerPid: number | null;
+    reverseHttpUrl: string | null;
+    dataDir: string;
+    lastError?: string | null;
+  };
+  roleBindings: Partial<Record<SessionRole, string>>;
+  sessions: BridgeSessionMeta[];
+  agyConversations: AgyConversationMeta[];
+  pendingRequests: PendingRequest[];
+  inbox: BridgeMessage[];
+  models: CodexModelSummary[];
+  modelDefaultEfforts: Record<string, ReasoningEffort>;
+  roleDefaults: Partial<Record<SessionRole, RoleDefaultOverride>>;
+  uiLocale?: UiLocale;
+}
+
+export type ReviewTargetInput =
+  | { type: "uncommittedChanges" }
+  | { type: "baseBranch"; branch: string }
+  | { type: "commit"; sha: string; title?: string | null }
+  | { type: "custom"; instructions: string };

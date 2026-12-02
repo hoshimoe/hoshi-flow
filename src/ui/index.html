@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hoshi Flow — Inter-Agent Workflow</title>
+    <!-- INLINE_STYLES -->
+  </head>
+  <body>
+    <div id="root" class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-logo" id="brand-logo"></div>
+          <div class="brand-copy">
+            <div class="brand-title-row">
+              <span class="brand-title" id="brand-title">Hoshi Flow</span>
+              <span class="status-pill" id="status-pill">
+                <span class="status-dot" id="status-dot"></span>
+                <span id="status-label">連線中…</span>
+              </span>
+            </div>
+            <div class="brand-sub" id="bridge-meta">跨 Agent 工作流控制台</div>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <div class="locale-picker" id="locale-picker">
+            <span class="locale-icon" id="locale-icon"></span>
+            <select id="select-locale" class="select-ghost" aria-label="Language"></select>
+          </div>
+          <label class="chip-toggle">
+            <input type="checkbox" id="toggle-archived" />
+            <span id="label-archived">含封存</span>
+          </label>
+          <label class="chip-toggle">
+            <input type="checkbox" id="toggle-autopoll" checked />
+            <span id="label-autopoll">自動更新</span>
+          </label>
+          <button type="button" class="btn btn-icon-label" id="btn-refresh">
+            <span class="btn-ico" id="ico-refresh"></span>
+            <span id="label-refresh">重新整理</span>
+          </button>
+        </div>
+      </header>
+
+      <nav class="tabs" role="tablist" id="main-tabs">
+        <button type="button" class="tab active" data-tab="all" role="tab">
+          <span class="tab-ico" data-tab-icon="all"></span>
+          <span data-tab-label="all">全部會話</span>
+        </button>
+        <button type="button" class="tab" data-tab="dev" role="tab">
+          <span class="tab-ico" data-tab-icon="dev"></span>
+          <span data-tab-label="dev">開發</span>
+        </button>
+        <button type="button" class="tab" data-tab="review" role="tab">
+          <span class="tab-ico" data-tab-icon="review"></span>
+          <span data-tab-label="review">審查</span>
+        </button>
+        <button type="button" class="tab" data-tab="test" role="tab">
+          <span class="tab-ico" data-tab-icon="test"></span>
+          <span data-tab-label="test">測試</span>
+        </button>
+        <button type="button" class="tab" data-tab="agy" role="tab">
+          <span class="tab-ico" data-tab-icon="agy"></span>
+          <span data-tab-label="agy">AGY 對話</span>
+          <span class="badge badge-soft hidden" id="agy-badge">0</span>
+        </button>
+        <button type="button" class="tab" data-tab="inbox" role="tab">
+          <span class="tab-ico" data-tab-icon="inbox"></span>
+          <span data-tab-label="inbox">雙向收件匣</span>
+          <span class="badge badge-alert hidden" id="inbox-badge">0</span>
+        </button>
+        <button type="button" class="tab" data-tab="settings" role="tab">
+          <span class="tab-ico" data-tab-icon="settings"></span>
+          <span data-tab-label="settings">設定</span>
+        </button>
+      </nav>
+
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <main class="main-grid" id="main-workspace">
+        <aside class="pane pane-left">
+          <div class="role-strip" id="role-strip"></div>
+
+          <div class="list-toolbar">
+            <div class="search-field">
+              <span class="search-ico" id="ico-session-search"></span>
+              <input
+                type="text"
+                id="session-search"
+                class="search-input"
+                placeholder="搜尋標題、ID 或模型…"
+              />
+              <button type="button" class="icon-clear hidden" id="btn-clear-session-search" aria-label="Clear"></button>
+            </div>
+            <span class="count-pill" id="sessions-count">0</span>
+          </div>
+
+          <div class="session-list" id="session-list">
+            <div class="empty-state" id="sessions-initial-empty">載入會話中…</div>
+          </div>
+        </aside>
+
+        <section class="pane pane-right">
+          <div id="detail-view" class="detail-view">
+            <div class="empty-hero" id="detail-initial-empty"></div>
+          </div>
+
+          <div class="composer" id="composer">
+            <div class="composer-controls">
+              <select id="compose-role" class="select select-role" aria-label="Target role">
+                <option value="dev">開發會話</option>
+                <option value="review">審查會話</option>
+                <option value="test">測試會話</option>
+              </select>
+              <select id="compose-mode" class="select select-mode" aria-label="Dispatch mode">
+                <option value="auto">自動 (start / resume / steer)</option>
+                <option value="start">開新會話 (start)</option>
+                <option value="resume">續接會話 (resume)</option>
+                <option value="handoff">依 ID 交接 (handoff)</option>
+                <option value="review">獨立審查 (review)</option>
+                <option value="steer">中途引導 (steer)</option>
+              </select>
+            </div>
+
+            <div class="composer-meta-row">
+              <div class="field-chip field-chip-id" id="compose-target-wrap">
+                <span class="field-chip-ico" id="ico-target-id"></span>
+                <input
+                  type="text"
+                  id="compose-target-id"
+                  class="field-chip-input"
+                  placeholder="指定／來源會話 ID（選填，支援前綴、codex:...、agy:...）"
+                />
+                <button type="button" class="icon-clear hidden" id="btn-clear-target-id" aria-label="Clear"></button>
+              </div>
+              <div class="field-chip field-chip-select">
+                <span class="field-chip-ico" id="ico-compose-model"></span>
+                <select id="compose-model" class="select-inline" aria-label="Model override">
+                  <option value="">模型：跟隨角色</option>
+                </select>
+              </div>
+              <div class="field-chip field-chip-select field-chip-effort">
+                <span class="field-chip-ico" id="ico-compose-effort"></span>
+                <select id="compose-effort" class="select-inline" aria-label="Effort override">
+                  <option value="">Effort：預設</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="composer-input-row">
+              <textarea
+                id="compose-input"
+                class="textarea"
+                rows="2"
+                placeholder="輸入任務指令（Ctrl+Enter 發送，支援進行中回合自動 steer 或搭配 ID 跨會話交接）…"
+              ></textarea>
+              <div class="composer-buttons">
+                <button type="button" class="btn btn-primary btn-send" id="btn-send">
+                  <span class="btn-ico" id="ico-send"></span>
+                  <span id="label-send">發送</span>
+                </button>
+                <button type="button" class="btn btn-danger btn-stop hidden" id="btn-interrupt">
+                  <span class="btn-ico" id="ico-stop"></span>
+                  <span id="label-stop">中斷</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <section class="panel-view hidden" id="agy-view">
+        <div class="surface-card">
+          <div class="card-head">
+            <div class="card-title-group">
+              <span class="card-title-ico" id="ico-agy-title"></span>
+              <span class="card-title" id="agy-heading">本機 Antigravity (AGY / Gemini) 對話</span>
+            </div>
+            <div class="header-tools">
+              <div class="search-field search-field-sm">
+                <span class="search-ico" id="ico-agy-search"></span>
+                <input
+                  type="text"
+                  id="agy-search"
+                  class="search-input"
+                  placeholder="搜尋標題、內容或 ID…"
+                />
+                <button type="button" class="icon-clear hidden" id="btn-clear-agy-search" aria-label="Clear"></button>
+              </div>
+              <span class="count-pill" id="agy-count">0</span>
+            </div>
+          </div>
+          <p class="card-hint" id="agy-hint"></p>
+          <div id="agy-list" class="card-stack"></div>
+        </div>
+      </section>
+
+      <section class="panel-view hidden" id="inbox-view">
+        <div class="two-col-grid">
+          <div class="surface-card">
+            <div class="card-head">
+              <div class="card-title-group">
+                <span class="card-title-ico ico-warn" id="ico-pending-title"></span>
+                <span class="card-title" id="pending-heading">待處理審批與提問</span>
+              </div>
+              <span class="count-pill" id="pending-count">0</span>
+            </div>
+            <div id="pending-list" class="card-stack"></div>
+          </div>
+
+          <div class="surface-card">
+            <div class="card-head">
+              <div class="card-title-group">
+                <span class="card-title-ico ico-accent" id="ico-messages-title"></span>
+                <span class="card-title" id="messages-heading">雙向通訊紀錄（Codex ↔ AGY）</span>
+              </div>
+              <span class="count-pill" id="messages-count">0</span>
+            </div>
+            <div id="messages-list" class="card-stack"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel-view hidden" id="settings-view">
+        <div class="settings-layout">
+          <div class="surface-card">
+            <div class="card-head">
+              <div class="card-title-group">
+                <span class="card-title-ico ico-accent" id="ico-hub-title"></span>
+                <span class="card-title" id="settings-hub-heading">多 Agent 工作流與介面偏好</span>
+              </div>
+              <span class="pill pill-soft" id="settings-hub-badge">v0.2.0</span>
+            </div>
+            <p class="card-hint" id="settings-hub-hint"></p>
+            <div class="hub-grid" id="settings-hub-body"></div>
+          </div>
+
+          <div class="two-col-grid">
+            <div class="surface-card">
+              <div class="card-head">
+                <div class="card-title-group">
+                  <span class="card-title-ico ico-accent" id="ico-models-title"></span>
+                  <span class="card-title" id="settings-models-heading">模型預設 Reasoning Effort</span>
+                </div>
+                <span class="count-pill" id="models-count">0</span>
+              </div>
+              <p class="card-hint" id="settings-models-hint"></p>
+              <div id="model-defaults-list" class="card-stack"></div>
+            </div>
+
+            <div class="surface-card">
+              <div class="card-head">
+                <div class="card-title-group">
+                  <span class="card-title-ico ico-accent" id="ico-roles-title"></span>
+                  <span class="card-title" id="settings-roles-heading">工作流角色頻道預設</span>
+                </div>
+                <span class="pill pill-soft" id="settings-roles-badge">持久化儲存</span>
+              </div>
+              <p class="card-hint" id="settings-roles-hint"></p>
+              <div id="role-defaults-list" class="card-stack"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+    <!-- INLINE_SCRIPT -->
+  </body>
+</html>
