@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="hf-logo-bg" x1="8" y1="8" x2="120" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="34" fill="url(#hf-logo-bg)"/>
+  <path d="M38 46C38 39.373 43.373 34 50 34H78" stroke="#E0F2FE" stroke-width="8" stroke-linecap="round"/>
+  <path d="M70 25L81.5 34L70 43" stroke="#E0F2FE" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M90 82C90 88.627 84.627 94 78 94H50" stroke="#A7F3D0" stroke-width="8" stroke-linecap="round"/>
+  <path d="M58 85L46.5 94L58 103" stroke="#A7F3D0" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M64 45.5L68.8 59.2L82.5 64L68.8 68.8L64 82.5L59.2 68.8L45.5 64L59.2 59.2L64 45.5Z" fill="#FFFFFF"/>
+  <circle cx="38" cy="64" r="8" fill="#BAE6FD"/>
+  <circle cx="90" cy="64" r="8" fill="#A7F3D0"/>
+</svg>

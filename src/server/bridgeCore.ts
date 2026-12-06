@@ -99,7 +99,12 @@ export interface SendPeerMessageOptions {
 export interface SendPeerMessageResult {
   ok: boolean;
   message: PeerMessage;
-  delivery: "delivered_live" | "queued_for_agy" | "queued" | "broadcast_queued";
+  delivery:
+    | "delivered_live"
+    | "queued_for_agy"
+    | "queued_for_claude"
+    | "queued"
+    | "broadcast_queued";
   targetPeer: string;
   sendResult?: SendMessageResult;
   agyConversation?: TriggerAgyConversationResult;
@@ -587,6 +592,54 @@ export class BridgeCore {
       };
     }
 
+    // Explicit claude:<id> or "claude" shortcut (resolves to latest Claude Desktop peer or claude:desktop)
+    if (lower === "claude") {
+      const latestClaude = this.manager.store
+        .listPeers()
+        .find((p) => p.platform === "claude");
+      if (latestClaude) {
+        return {
+          kind: "peer",
+          canonical: latestClaude.peerId,
+          platform: "claude",
+          sessionId: latestClaude.sessionId,
+          label: latestClaude.title ? `Claude: ${latestClaude.title}` : latestClaude.peerId,
+        };
+      }
+      return {
+        kind: "peer",
+        canonical: "claude:desktop",
+        platform: "claude",
+        sessionId: "desktop",
+        label: "Claude Desktop",
+      };
+    }
+
+    if (/^claude:/i.test(raw)) {
+      const suffix = raw.slice(7).trim();
+      if (!suffix) throw new Error("Claude peer address must include an ID (e.g. claude:desktop).");
+      const reg = this.findRegisteredPeerByPrefix(suffix, "claude");
+      if (reg) {
+        return {
+          kind: "peer",
+          canonical: reg.peerId,
+          platform: "claude",
+          sessionId: reg.sessionId,
+          label: reg.title ? `Claude: ${reg.title}` : `claude:${reg.sessionId.slice(0, 12)}`,
+        };
+      }
+      if (opts.allowUnseenExplicit !== false && suffix.length >= 2) {
+        return {
+          kind: "peer",
+          canonical: `claude:${suffix}`,
+          platform: "claude",
+          sessionId: suffix,
+          label: `claude:${suffix.slice(0, 12)}`,
+        };
+      }
+      throw new Error(`Claude peer "${raw}" not found.`);
+    }
+
     // Explicit agy:<id or prefix>
     if (/^agy:/i.test(raw)) {
       const suffix = raw.slice(4).trim();
@@ -699,7 +752,7 @@ export class BridgeCore {
     }
 
     throw new Error(
-      `Peer target "${raw}" not found. Use agy:<id>, codex:<id>, dev/review/test, workflow:<id>, broadcast, new:agy, or new:codex.`,
+      `Peer target "${raw}" not found. Use agy:<id>, codex:<id>, claude:<id>, claude:desktop, dev/review/test, workflow:<id>, broadcast, new:agy, or new:codex.`,
     );
   }
 
@@ -800,7 +853,7 @@ export class BridgeCore {
 
     const addWorkflowParticipant = (peerId?: string) => {
       if (!workflowId || !peerId) return;
-      if (!peerId.startsWith("agy:") && !peerId.startsWith("codex:")) return;
+      if (!peerId.startsWith("agy:") && !peerId.startsWith("codex:") && !peerId.startsWith("claude:")) return;
       const existingWf = this.manager.store.getWorkflow(workflowId);
       if (!existingWf) return;
       if (!existingWf.participants.includes(peerId)) {
@@ -1020,6 +1073,46 @@ export class BridgeCore {
       };
     }
 
+    // 3b. Target is a Claude Desktop / Claude Code peer
+    if (resolvedTarget.kind === "peer" && resolvedTarget.platform === "claude") {
+      this.manager.store.upsertPeer({
+        peerId: resolvedTarget.canonical,
+        platform: "claude",
+        sessionId: resolvedTarget.sessionId,
+        shortId: resolvedTarget.sessionId.slice(0, 8),
+        workflowIds: workflowId ? [workflowId] : undefined,
+      });
+      addWorkflowParticipant(resolvedTarget.canonical);
+
+      const peerMsg = this.manager.store.appendPeerMessage({
+        from: fromCanonical,
+        fromLabel: opts.fromLabel,
+        to: resolvedTarget.canonical,
+        toLabel: resolvedTarget.label,
+        kind,
+        priority,
+        title,
+        message: body,
+        workflowId,
+        taskId: opts.taskId,
+        files: opts.files,
+        artifacts: opts.artifacts,
+        replyToId: opts.replyToId,
+        requiresReply: opts.requiresReply,
+        deliveryStatus: "queued",
+      });
+      this.peerEvents.emit("message", peerMsg);
+
+      return {
+        ok: true,
+        message: peerMsg,
+        delivery: "queued_for_claude",
+        targetPeer: resolvedTarget.canonical,
+        deliveryHint:
+          "Queued for target Claude Desktop peer. Claude can read or long-poll via get_peer_messages or view it live in the embedded Hoshi Flow MCP App panel.",
+      };
+    }
+
     // 4. Target is workflow:<wfId> or broadcast
     const peerMsg = this.manager.store.appendPeerMessage({
       from: fromCanonical,
@@ -1170,13 +1263,15 @@ export class BridgeCore {
       opts.tasks && opts.tasks.length > 0 ? opts.tasks : buildTemplateTasks(template, owner);
 
     const participantSet = new Set<string>();
-    if (owner && (owner.startsWith("agy:") || owner.startsWith("codex:"))) {
-      participantSet.add(owner);
+    const isPeerAddress = (id?: string) =>
+      Boolean(id && (id.startsWith("agy:") || id.startsWith("codex:") || id.startsWith("claude:")));
+    if (isPeerAddress(owner)) {
+      participantSet.add(owner!);
     }
     for (const p of opts.participants ?? []) {
       const normalized = await this.normalizeOptionalPeerId(p);
-      if (normalized && (normalized.startsWith("agy:") || normalized.startsWith("codex:"))) {
-        participantSet.add(normalized);
+      if (isPeerAddress(normalized)) {
+        participantSet.add(normalized!);
       }
     }
 
@@ -1187,19 +1282,18 @@ export class BridgeCore {
       const normalizedAssignee = item.assignee
         ? await this.normalizeOptionalPeerId(item.assignee)
         : undefined;
-      if (
-        normalizedAssignee &&
-        (normalizedAssignee.startsWith("agy:") || normalizedAssignee.startsWith("codex:"))
-      ) {
-        participantSet.add(normalizedAssignee);
+      if (isPeerAddress(normalizedAssignee)) {
+        participantSet.add(normalizedAssignee!);
       }
       const inferredPlatform: SessionPlatform | undefined =
         item.assigneePlatform ??
         (normalizedAssignee?.startsWith("agy:")
           ? "agy"
-          : normalizedAssignee?.startsWith("codex:") || item.role
-            ? "codex"
-            : undefined);
+          : normalizedAssignee?.startsWith("claude:")
+            ? "claude"
+            : normalizedAssignee?.startsWith("codex:") || item.role
+              ? "codex"
+              : undefined);
 
       tasks.push({
         taskId,
@@ -1240,7 +1334,7 @@ export class BridgeCore {
       if (colonIdx > 0) {
         const platform = p.slice(0, colonIdx) as SessionPlatform;
         const sessionId = p.slice(colonIdx + 1);
-        if (platform === "agy" || platform === "codex") {
+        if (platform === "agy" || platform === "codex" || platform === "claude") {
           this.manager.store.upsertPeer({
             peerId: p,
             platform,
@@ -1384,8 +1478,11 @@ export class BridgeCore {
           task.assignee = normalizedAssignee;
           if (normalizedAssignee.startsWith("agy:")) task.assigneePlatform = "agy";
           else if (normalizedAssignee.startsWith("codex:")) task.assigneePlatform = "codex";
+          else if (normalizedAssignee.startsWith("claude:")) task.assigneePlatform = "claude";
           if (
-            (normalizedAssignee.startsWith("agy:") || normalizedAssignee.startsWith("codex:")) &&
+            (normalizedAssignee.startsWith("agy:") ||
+              normalizedAssignee.startsWith("codex:") ||
+              normalizedAssignee.startsWith("claude:")) &&
             !wf.participants.includes(normalizedAssignee)
           ) {
             wf.participants.push(normalizedAssignee);
@@ -1400,7 +1497,9 @@ export class BridgeCore {
       }
 
       if (
-        (updatedBy.startsWith("agy:") || updatedBy.startsWith("codex:")) &&
+        (updatedBy.startsWith("agy:") ||
+          updatedBy.startsWith("codex:") ||
+          updatedBy.startsWith("claude:")) &&
         !wf.participants.includes(updatedBy)
       ) {
         wf.participants.push(updatedBy);
@@ -1548,7 +1647,11 @@ export class BridgeCore {
       opts.target?.trim() ||
       task.assignee?.trim() ||
       task.role ||
-      (task.assigneePlatform === "agy" ? "new:agy" : "dev");
+      (task.assigneePlatform === "agy"
+        ? "new:agy"
+        : task.assigneePlatform === "claude"
+          ? "claude"
+          : "dev");
 
     const upstreamSummaries: string[] = [];
     const upstreamFiles = new Set<string>();
@@ -1609,10 +1712,15 @@ export class BridgeCore {
       t.dispatchedSessionId = dispatchResult.targetPeer;
       if (
         dispatchResult.targetPeer.startsWith("agy:") ||
-        dispatchResult.targetPeer.startsWith("codex:")
+        dispatchResult.targetPeer.startsWith("codex:") ||
+        dispatchResult.targetPeer.startsWith("claude:")
       ) {
         t.assignee = dispatchResult.targetPeer;
-        t.assigneePlatform = dispatchResult.targetPeer.startsWith("agy:") ? "agy" : "codex";
+        t.assigneePlatform = dispatchResult.targetPeer.startsWith("agy:")
+          ? "agy"
+          : dispatchResult.targetPeer.startsWith("claude:")
+            ? "claude"
+            : "codex";
         if (!draft.participants.includes(dispatchResult.targetPeer)) {
           draft.participants.push(dispatchResult.targetPeer);
         }
@@ -1632,6 +1740,48 @@ export class BridgeCore {
   }
 
   public async getSessionContext(sessionRef: string, turnLimit = 6): Promise<SessionContextPacket> {
+    if (/^claude(:|$)/i.test(sessionRef.trim())) {
+      const resolvedPeer = await this.resolvePeerAddress(sessionRef, { allowUnseenExplicit: true });
+      const canonical = resolvedPeer.canonical;
+      const peer = this.manager.store.readState().peers[canonical];
+      const peerIdShort = canonical.replace(/^claude:/, "").slice(0, 8);
+      const { messages } = this.manager.store.listPeerMessages({ targetPeer: canonical, limit: turnLimit * 2 });
+      const { messages: sent } = this.manager.store.listPeerMessages({ fromPeer: canonical, limit: turnLimit * 2 });
+      const combined = [...messages, ...sent]
+        .filter((m, idx, arr) => arr.findIndex((x) => x.id === m.id) === idx)
+        .sort((a, b) => a.seq - b.seq)
+        .slice(-turnLimit);
+      const recentTurns: SessionContextTurn[] = combined.map((m) => ({
+        turnId: `pmsg_${m.seq}`,
+        user: m.to === canonical ? `[${m.from} → ${m.kind}] ${m.title}\n${m.message}` : "",
+        assistant: m.from === canonical ? `[→ ${m.to} / ${m.kind}] ${m.title}\n${m.message}` : "",
+        files: m.files,
+      }));
+      const modifiedFiles = Array.from(new Set(combined.flatMap((m) => m.files ?? [])));
+      const title = peer?.title || canonical;
+      const summaryLines = [
+        `來源平台：Claude Desktop (${canonical})`,
+        `標題：${title}`,
+        peer?.cwd ? `工作目錄：${peer.cwd}` : "",
+        modifiedFiles.length > 0 ? `相關檔案：${modifiedFiles.join(", ")}` : "",
+        "",
+        `最近 ${recentTurns.length} 則同儕互動：`,
+        ...combined.map((m) => `- #${m.seq} [${m.kind}] ${m.from} → ${m.to} | ${m.title}: ${truncateText(m.message, 400)}`),
+      ].filter((l, idx) => l !== "" || idx >= 4);
+      return {
+        platform: "claude",
+        sessionId: canonical.replace(/^claude:/, ""),
+        shortId: peerIdShort,
+        title,
+        cwd: peer?.cwd ?? null,
+        status: peer ? "registered" : "standby",
+        recentTurns,
+        modifiedFiles,
+        recentInboxMessages: [],
+        handoffSummaryText: summaryLines.join("\n"),
+      };
+    }
+
     const resolved = await this.resolveAnySessionRef(sessionRef);
     if (resolved.platform === "agy") {
       return readAgyConversationTranscript(resolved.id, turnLimit, this.env);
@@ -1741,6 +1891,33 @@ export class BridgeCore {
       files: context.modifiedFiles.length > 0 ? context.modifiedFiles : undefined,
       suggestedNextAction: opts.instructions,
     });
+
+    if (targetPlatform === "claude") {
+      const claudeTarget = opts.targetSession?.trim()
+        ? opts.targetSession.trim().startsWith("claude:")
+          ? opts.targetSession.trim()
+          : `claude:${opts.targetSession.trim()}`
+        : "claude";
+      const peerResult = await this.sendPeerMessage({
+        fromSession: `${context.platform}:${context.sessionId}`,
+        to: claudeTarget,
+        title: `[${actionLabel}] ${context.title}`,
+        message: handoffBrief,
+        kind: "handoff",
+        priority: "high",
+        files: context.modifiedFiles.length > 0 ? context.modifiedFiles : undefined,
+      });
+      return {
+        ok: true,
+        action: opts.action,
+        sourcePlatform: context.platform,
+        sourceSessionId: context.sessionId,
+        targetPlatform: "claude",
+        targetSessionId: peerResult.targetPeer.replace(/^claude:/, ""),
+        messageId: peerResult.message.id,
+        handoffBrief,
+      };
+    }
 
     if (targetPlatform === "agy") {
       // If a specific target AGY conversation is provided, route through the Peer Bus.

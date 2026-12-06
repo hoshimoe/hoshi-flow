@@ -39,7 +39,21 @@ await esbuild.build({
   },
 });
 
-// 3. Bundle Antigravity lifecycle hook (SessionStart / PreInvocation / Stop)
+// 3. Bundle Claude Desktop MCP App Server (self-contained Node ESM)
+await esbuild.build({
+  entryPoints: [path.join(rootDir, "src", "server", "entryClaudeDesktop.ts")],
+  outfile: path.join(distDir, "hoshi-flow-claude-mcp.mjs"),
+  bundle: true,
+  platform: "node",
+  target: "node22",
+  format: "esm",
+  sourcemap: false,
+  banner: {
+    js: 'import { createRequire as __createRequire } from "node:module"; const require = __createRequire(import.meta.url);',
+  },
+});
+
+// 4. Bundle Antigravity lifecycle hook (SessionStart / PreInvocation / Stop)
 await esbuild.build({
   entryPoints: [path.join(rootDir, "src", "hooks", "agyHook.ts")],
   outfile: path.join(distDir, "hoshi-flow-hook.mjs"),
@@ -50,7 +64,7 @@ await esbuild.build({
   sourcemap: false,
 });
 
-// 4. Bundle MCP App UI into a single CSP-compliant self-contained HTML document
+// 5. Bundle MCP App UI into a single CSP-compliant self-contained HTML document
 const uiJsResult = await esbuild.build({
   entryPoints: [path.join(rootDir, "src", "ui", "app.ts")],
   bundle: true,
@@ -87,6 +101,7 @@ fs.writeFileSync(htmlOutPath, singleFileHtml, "utf8");
 const stats = [
   "hoshi-flow-server.mjs",
   "hoshi-flow-codex-mcp.mjs",
+  "hoshi-flow-claude-mcp.mjs",
   "hoshi-flow-hook.mjs",
   path.join("ui", "app.html"),
 ].map((rel) => {

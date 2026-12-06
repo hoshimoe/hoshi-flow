@@ -23,7 +23,7 @@ import type {
 const ROLE_ENUM = z.enum(["dev", "review", "test"]);
 const KIND_ENUM = z.enum(["progress", "finding", "blocker", "handoff", "completed"]);
 const ACTION_ENUM = z.enum(["handoff", "resume", "review"]);
-const PLATFORM_ENUM = z.enum(["codex", "agy"]);
+const PLATFORM_ENUM = z.enum(["codex", "agy", "claude"]);
 const EFFORT_ENUM = z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const SANDBOX_ENUM = z.enum(["read-only", "workspace-write", "danger-full-access"]);
 const PEER_KIND_ENUM = z.enum([
@@ -108,7 +108,7 @@ export function createCodexReverseStdioServer(dataDir?: string): McpServer {
   const store = new StateStore(dataDir ?? resolveSharedDataDir());
   const server = new McpServer({
     name: "hoshi-flow-reverse",
-    version: "0.3.0",
+    version: "0.4.0",
   });
 
   server.registerTool(

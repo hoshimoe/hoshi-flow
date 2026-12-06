@@ -1,0 +1,110 @@
+name: Release Plugins
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.4.0); defaults to v<package.json version>"
+        required: false
+        type: string
+      prerelease:
+        description: "Mark release as prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Package & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: bash
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            TAG_VER="${TAG_NAME#v}"
+            if [ "$TAG_VER" != "$PKG_VERSION" ]; then
+              echo "::error::Tag version ($TAG_VER) does not match package.json version ($PKG_VERSION)."
+              exit 1
+            fi
+          else
+            INPUT_TAG="${{ inputs.tag }}"
+            TAG_NAME="${INPUT_TAG:-v${PKG_VERSION}}"
+          fi
+          echo "version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build all server, hook, and UI bundles
+        run: npm run build
+
+      - name: Run full test suite
+        run: npm test
+
+      - name: Package Antigravity (.zip), Codex (.zip), and Claude Desktop (.mcpb) plugins
+        run: npm run package:plugins
+
+      - name: Verify SHA256SUMS
+        run: (cd release && sha256sum -c SHA256SUMS.txt)
+
+      - name: Generate Release Notes
+        shell: bash
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          cat <<EOF > release/RELEASE_NOTES.md
+          ## Hoshi Flow v${VER}
+
+          Cross-agent workflow orchestration & same-origin peer messaging MCP App console for **Antigravity (AGY / Gemini)**, **OpenAI Codex**, and **Claude Desktop**.
+
+          ### Release Packages
+          | Client | Asset | Install |
+          |---|---|---|
+          | **Claude Desktop** | \`hoshi-flow-v${VER}-claude-desktop.mcpb\` | Double-click the \`.mcpb\` file or install via Claude Desktop Settings → Extensions (1-click, includes embedded MCP App UI) |
+          | **Antigravity (AGY)** | \`hoshi-flow-v${VER}-antigravity-plugin.zip\` | Extract \`hoshi-flow/\` into \`~/.gemini/config/plugins/\` (includes MCP App Server + \`hooks.json\` automatic AGY↔AGY delivery) |
+          | **OpenAI Codex (Desktop / CLI)** | \`hoshi-flow-v${VER}-codex-plugin.zip\` | Extract and run \`node install-codex-plugin.mjs\` to register \`hoshi-flow@hoshimoe-local\` |
+          | **Checksums** | \`SHA256SUMS.txt\` | Verify integrity with \`sha256sum -c SHA256SUMS.txt\` |
+
+          ### SHA-256 Checksums
+          \`\`\`text
+          $(cat release/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Hoshi Flow ${{ steps.meta.outputs.tag }}
+          body_path: release/RELEASE_NOTES.md
+          prerelease: ${{ inputs.prerelease == true }}
+          generate_release_notes: true
+          files: |
+            release/hoshi-flow-v*.zip
+            release/hoshi-flow-v*.mcpb
+            release/SHA256SUMS.txt

@@ -34,7 +34,7 @@ const ROLE_ENUM = z.enum(["dev", "review", "test"]);
 const ROLE_FILTER_ENUM = z.enum(["all", "dev", "review", "test"]);
 const MODE_ENUM = z.enum(["auto", "start", "resume", "steer", "review"]);
 const ACTION_ENUM = z.enum(["handoff", "resume", "review"]);
-const PLATFORM_ENUM = z.enum(["codex", "agy"]);
+const PLATFORM_ENUM = z.enum(["codex", "agy", "claude"]);
 const SANDBOX_ENUM = z.enum(["read-only", "workspace-write", "danger-full-access"]);
 const APPROVAL_ENUM = z.enum(["on-request", "untrusted", "never"]);
 const REVIEWER_ENUM = z.enum(["auto_review", "user", "guardian_subagent"]);
@@ -179,12 +179,12 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
   const server = new McpServer(
     {
       name: "hoshi-flow",
-      version: "0.3.0",
+      version: "0.4.0",
     },
     {
       instructions: [
-        "Hoshi Flow 連接 Antigravity (AGY / Gemini) 與本機 Codex App Server，支援跨 Agent 與同來源對話（AGY↔AGY、Codex↔Codex、AGY↔Codex）即時通訊、進度同步與多階段工作流編排。",
-        "核心流程：用 send_peer_message / get_peer_messages 在任意 AGY 對話、Codex 會話或 workflow:<id> 之間傳訊與同步進度（AGY 端可透過生命週期 Hook 自動投遞）；用 create_workflow / get_workflow / dispatch_workflow_task / update_workflow_task 編排具相依性的多 Agent 工作流；用 list_sessions / list_agy_conversations / send_message / get_reply / handoff_session / archive_session / configure_model_defaults 管理 Codex 角色會話與模型預設 effort。",
+        "Hoshi Flow 連接 Antigravity (AGY / Gemini)、OpenAI Codex App Server 與 Claude Desktop，支援跨 Agent 與同來源對話（AGY↔AGY、Codex↔Codex、Claude↔Claude、AGY↔Codex↔Claude）即時通訊、進度同步與多階段工作流編排。",
+        "核心流程：用 send_peer_message / get_peer_messages 在任意 AGY 對話（agy:<id>）、Codex 會話（codex:<id>/dev/review/test）、Claude Desktop（claude:desktop / claude:<id>）或 workflow:<id> 之間傳訊與同步進度（AGY 端透過生命週期 Hook 自動投遞）；用 create_workflow / get_workflow / dispatch_workflow_task / update_workflow_task 編排具相依性的多 Agent 工作流。",
       ].join("\n"),
     },
   );
@@ -516,7 +516,7 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
       inputSchema: {
         source_session: z.string().min(1).describe("來源 Codex/AGY 會話 ID、前綴或角色"),
         action: ACTION_ENUM.describe("handoff（交接）/ resume（續接）/ review（獨立審查）"),
-        target_platform: PLATFORM_ENUM.optional().describe("目標平台：codex（預設）或 agy"),
+        target_platform: PLATFORM_ENUM.optional().describe("目標平台：codex（預設）、agy 或 claude"),
         target_session: z.string().optional().describe("既有目標 Codex 會話 ID 或前綴（省略則依 action 自動建立或續接）"),
         target_role: ROLE_ENUM.optional().describe("目標角色：dev / review / test"),
         instructions: z.string().optional().describe("本次交接、續接或審查的明確任務指示"),
@@ -716,13 +716,13 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
     {
       title: "跨對話／同來源傳訊與派發任務",
       description:
-        "向任意同來源或跨平台會話傳送訊息、進度同步、阻塞回報、回覆或任務派發：支援 AGY↔AGY（agy:<id> / new:agy）、Codex↔Codex（codex:<id> / dev / review / test / new:codex）、工作流頻道（workflow:<wfId>）與全體廣播（broadcast）。對既有 AGY 對話投遞後，將由 Hoshi Flow 生命週期 Hook 自動注入對方對話。",
+        "向任意同來源或跨平台會話傳送訊息、進度同步、阻塞回報、回覆或任務派發：支援 AGY↔AGY（agy:<id> / new:agy）、Codex↔Codex（codex:<id> / dev / review / test / new:codex）、Claude Desktop（claude:desktop / claude:<id>）、工作流頻道（workflow:<wfId>）與全體廣播（broadcast）。對既有 AGY 對話投遞後，將由 Hoshi Flow 生命週期 Hook 自動注入對方對話。",
       inputSchema: {
         to: z
           .string()
           .min(1)
           .describe(
-            "目標位址：agy:<id>、codex:<id>、至少 6 碼唯一前綴、dev/review/test、workflow:<wfId>、broadcast、new:agy 或 new:codex",
+            "目標位址：agy:<id>、codex:<id>、claude:desktop、claude:<id>、至少 6 碼唯一前綴、dev/review/test、workflow:<wfId>、broadcast、new:agy 或 new:codex",
           ),
         title: z.string().min(1).describe("簡短主旨"),
         message: z.string().min(1).describe("訊息、進度同步內容或具體任務說明"),

@@ -73,7 +73,7 @@ const TAB_ICONS: Record<ActiveTab, IconName> = {
 
 const FALLBACK_EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh"];
 
-const app = new App({ name: "hoshi-flow-ui", version: "0.3.0" }, {});
+const app = new App({ name: "hoshi-flow-ui", version: "0.4.0" }, {});
 
 let currentLocale: UiLocale = detectInitialLocale();
 let localeUserOverride = false;
@@ -123,7 +123,11 @@ function escapeHtml(text: string): string {
 function formatTime(unixSeconds?: number | null): string {
   if (!unixSeconds) return "-";
   const date = new Date(unixSeconds * 1000);
-  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return date.toLocaleTimeString(currentLocale, {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
 }
 
 function showToast(text: string, isError = false): void {
@@ -827,7 +831,7 @@ function renderDetail(): void {
                   promptText
                     ? `<div class="turn-prompt">
                         <div class="turn-block-label">${icon("user", 11)}<span>${escapeHtml(tr("detailUserLabel"))}</span></div>
-                        <div>${escapeHtml(promptText)}</div>
+                        <div class="turn-prompt-text">${escapeHtml(promptText)}</div>
                       </div>`
                     : ""
                 }
@@ -1483,9 +1487,11 @@ function syncPeerTargetsDatalist(): void {
     "dev",
     "review",
     "test",
+    "claude:desktop",
     "broadcast",
     "new:codex",
     "new:agy",
+    ...(dashboard.peers ?? []).filter((p) => p.platform === "claude").map((p) => p.peerId),
     ...(dashboard.workflows ?? []).map((w) => `workflow:${w.workflowId}`),
     ...(dashboard.agyConversations ?? []).map((c) => `agy:${c.conversationId}`),
     ...(dashboard.sessions ?? []).slice(0, 20).map((s) => `codex:${s.sessionId}`),
@@ -1740,6 +1746,8 @@ function renderSettings(): void {
   const modelsCount = $("models-count");
 
   const codexConnected = Boolean(dashboard?.bridgeStatus.connected);
+  const claudePeers = (dashboard?.peers ?? []).filter((p) => p.platform === "claude");
+  const claudeConnected = claudePeers.length > 0;
   hubEl.innerHTML = `
     <div class="hub-block">
       <div class="hub-block-label">${icon("globe", 13)}<span>${escapeHtml(tr("languageLabel"))}</span></div>
@@ -1775,9 +1783,9 @@ function renderSettings(): void {
         <div class="agent-row">
           <span class="agent-id">
             <span class="agent-badge-ico claude">${icon("agentClaude", 13)}</span>
-            <span>Claude Code</span>
+            <span>Claude Desktop (MCPB)</span>
           </span>
-          <span class="pill effort">${escapeHtml(tr("agentStatusPlanned"))}</span>
+          <span class="pill ${claudeConnected ? "done" : "role"}">${escapeHtml(claudeConnected ? tr("agentStatusConnected") : tr("agentStatusStandby"))}</span>
         </div>
       </div>
     </div>

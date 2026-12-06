@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build bundles
+        run: npm run build
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Package distributable plugins (.zip & .mcpb)
+        run: npm run package:plugins
+
+      - name: Verify release package integrity
+        shell: bash
+        run: |
+          test -f release/SHA256SUMS.txt
+          test -f release/release-manifest.json
+          ls -lh release/
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd release && sha256sum -c SHA256SUMS.txt)
+          fi
+
+      - name: Upload preview plugin packages
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hoshi-flow-plugins-preview
+          path: |
+            release/*.zip
+            release/*.mcpb
+            release/SHA256SUMS.txt
+          retention-days: 14

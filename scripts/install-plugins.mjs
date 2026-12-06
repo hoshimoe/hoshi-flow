@@ -18,31 +18,17 @@ const codexMarketplaceName = "hoshimoe-local";
 const codexMarketplaceDir = path.join(homeDir, ".codex", "marketplaces", codexMarketplaceName);
 const codexPluginSrcDir = path.join(codexMarketplaceDir, "plugins", "hoshi-flow");
 
-const VERSION = "0.3.0";
+const claudeInstallDir = path.join(sharedDataDir, "claude-desktop");
 
-const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
-  <defs>
-    <linearGradient id="hf-logo-bg" x1="8" y1="8" x2="120" y2="120" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#4F46E5"/>
-      <stop offset="55%" stop-color="#2563EB"/>
-      <stop offset="100%" stop-color="#0EA5E9"/>
-    </linearGradient>
-  </defs>
-  <rect x="6" y="6" width="116" height="116" rx="34" fill="url(#hf-logo-bg)"/>
-  <path d="M38 46C38 39.373 43.373 34 50 34H78" stroke="#E0F2FE" stroke-width="8" stroke-linecap="round"/>
-  <path d="M70 25L81.5 34L70 43" stroke="#E0F2FE" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M90 82C90 88.627 84.627 94 78 94H50" stroke="#A7F3D0" stroke-width="8" stroke-linecap="round"/>
-  <path d="M58 85L46.5 94L58 103" stroke="#A7F3D0" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M64 45.5L68.8 59.2L82.5 64L68.8 68.8L64 82.5L59.2 68.8L45.5 64L59.2 59.2L64 45.5Z" fill="#FFFFFF"/>
-  <circle cx="38" cy="64" r="8" fill="#BAE6FD"/>
-  <circle cx="90" cy="64" r="8" fill="#A7F3D0"/>
-</svg>
-`;
+const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
+const VERSION = pkg.version || "0.4.0";
+const LOGO_SVG = fs.readFileSync(path.join(rootDir, "assets", "logo.svg"), "utf8");
 
 function ensureBuildArtifacts() {
   const required = [
     path.join(distDir, "hoshi-flow-server.mjs"),
     path.join(distDir, "hoshi-flow-codex-mcp.mjs"),
+    path.join(distDir, "hoshi-flow-claude-mcp.mjs"),
     path.join(distDir, "hoshi-flow-hook.mjs"),
     path.join(distDir, "ui", "app.html"),
   ];
@@ -417,6 +403,87 @@ description: Communicate from Codex sessions back to Antigravity (AGY / Gemini) 
   }
 }
 
+function resolveClaudeConfigDir() {
+  if (process.env.CLAUDE_DESKTOP_CONFIG_DIR?.trim()) {
+    return process.env.CLAUDE_DESKTOP_CONFIG_DIR.trim();
+  }
+  if (process.platform === "win32") {
+    const appData = process.env.APPDATA || path.join(homeDir, "AppData", "Roaming");
+    return path.join(appData, "Claude");
+  }
+  if (process.platform === "darwin") {
+    return path.join(homeDir, "Library", "Application Support", "Claude");
+  }
+  return path.join(homeDir, ".config", "Claude");
+}
+
+function installClaudeDesktopPlugin() {
+  fs.mkdirSync(claudeInstallDir, { recursive: true });
+  const serverDest = path.join(claudeInstallDir, "hoshi-flow-claude-mcp.mjs");
+  const uiDest = path.join(claudeInstallDir, "ui", "app.html");
+  copyFile(path.join(distDir, "hoshi-flow-claude-mcp.mjs"), serverDest);
+  copyFile(path.join(distDir, "ui", "app.html"), uiDest);
+  writeText(path.join(claudeInstallDir, "logo.svg"), LOGO_SVG);
+
+  console.log(`[OK] Staged Claude Desktop MCP App bundle -> ${claudeInstallDir}`);
+
+  if (process.argv.includes("--skip-claude")) {
+    console.log("[INFO] Skipped updating claude_desktop_config.json (--skip-claude).");
+    return;
+  }
+
+  const claudeConfigDir = resolveClaudeConfigDir();
+  const forceClaude = process.argv.includes("--claude");
+  if (!fs.existsSync(claudeConfigDir) && !forceClaude) {
+    console.log(
+      `[INFO] Claude Desktop config directory not found (${claudeConfigDir}); skipped modifying claude_desktop_config.json. Pass --claude or install the .mcpb bundle from Releases.`,
+    );
+    return;
+  }
+
+  fs.mkdirSync(claudeConfigDir, { recursive: true });
+  const configPath = path.join(claudeConfigDir, "claude_desktop_config.json");
+  let config = {};
+  if (fs.existsSync(configPath)) {
+    try {
+      const raw = fs.readFileSync(configPath, "utf8").trim();
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          config = parsed;
+        }
+      }
+    } catch (err) {
+      console.warn(
+        `[WARN] Existing claude_desktop_config.json could not be parsed; leaving it untouched: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return;
+    }
+  }
+
+  const mcpServers =
+    config.mcpServers && typeof config.mcpServers === "object" && !Array.isArray(config.mcpServers)
+      ? { ...config.mcpServers }
+      : {};
+
+  mcpServers.hoshi_flow = {
+    command: "node",
+    args: [serverDest],
+    env: {
+      HOSHI_FLOW_DATA_DIR: sharedDataDir,
+      HOSHI_FLOW_APP_HTML: uiDest,
+      HOSHI_FLOW_PEER_ID: "claude:desktop",
+    },
+  };
+
+  const nextConfig = { ...config, mcpServers };
+  const tmpPath = `${configPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, `${JSON.stringify(nextConfig, null, 2)}\n`, "utf8");
+  fs.renameSync(tmpPath, configPath);
+  console.log(`[OK] Registered hoshi_flow MCP server in Claude Desktop -> ${configPath}`);
+}
+
 ensureBuildArtifacts();
 installAgyPlugin();
 installCodexPlugin();
+installClaudeDesktopPlugin();

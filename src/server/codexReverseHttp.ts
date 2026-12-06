@@ -5,13 +5,18 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { z } from "zod";
 import type { BridgeCore, WorkflowTaskInput } from "./bridgeCore.js";
 import type {
+  ApprovalPolicy,
+  ApprovalsReviewer,
   BridgeMessageKind,
   HandoffAction,
   PeerMessageKind,
   ReasoningEffort,
+  ReviewTargetInput,
   SandboxMode,
+  SendMode,
   SessionPlatform,
   SessionRole,
+  UiLocale,
   WorkflowStatus,
   WorkflowTaskStatus,
   WorkflowTemplate,
@@ -27,7 +32,7 @@ const ALLOWED_LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 const ROLE_ENUM = z.enum(["dev", "review", "test"]);
 const KIND_ENUM = z.enum(["progress", "finding", "blocker", "handoff", "completed"]);
 const ACTION_ENUM = z.enum(["handoff", "resume", "review"]);
-const PLATFORM_ENUM = z.enum(["codex", "agy"]);
+const PLATFORM_ENUM = z.enum(["codex", "agy", "claude"]);
 const EFFORT_ENUM = z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const SANDBOX_ENUM = z.enum(["read-only", "workspace-write", "danger-full-access"]);
 const PEER_KIND_ENUM = z.enum([
@@ -706,7 +711,7 @@ export class CodexReverseHttpServer {
 
         const mcpServer = new McpServer({
           name: "hoshi-flow-reverse",
-          version: "0.3.0",
+          version: "0.4.0",
         });
         registerCodexReverseTools(mcpServer, this.core);
 
@@ -930,6 +935,108 @@ export class CodexReverseHttpServer {
               dispatchedBy: typeof args.dispatched_by === "string" ? args.dispatched_by : undefined,
               waitSeconds: typeof args.wait_seconds === "number" ? args.wait_seconds : undefined,
             });
+            break;
+          case "list_sessions":
+            result = await this.core.listSessions({
+              role: (args.role as SessionRole | "all" | undefined) ?? "all",
+              cwd: typeof args.cwd === "string" ? args.cwd : undefined,
+              includeArchived: Boolean(args.includeArchived),
+              includeSubAgents: Boolean(args.includeSubAgents),
+              limit: typeof args.limit === "number" ? args.limit : undefined,
+              searchTerm: typeof args.searchTerm === "string" ? args.searchTerm : undefined,
+            });
+            break;
+          case "send_message":
+            result = await this.core.sendMessage({
+              message: String(args.message ?? ""),
+              sessionId: typeof args.session_id === "string" ? args.session_id : undefined,
+              role: args.role as SessionRole | undefined,
+              mode: args.mode as SendMode | undefined,
+              cwd: typeof args.cwd === "string" ? args.cwd : undefined,
+              model: typeof args.model === "string" ? args.model : undefined,
+              effort: args.effort as ReasoningEffort | undefined,
+              sandbox: args.sandbox as SandboxMode | undefined,
+              approvalPolicy: args.approval_policy as ApprovalPolicy | undefined,
+              approvalsReviewer: args.approvals_reviewer as ApprovalsReviewer | undefined,
+              name: typeof args.name === "string" ? args.name : undefined,
+              handoffFrom: typeof args.handoff_from === "string" ? args.handoff_from : undefined,
+              ephemeral: Boolean(args.ephemeral),
+              reviewTarget: args.review_target as ReviewTargetInput | undefined,
+              waitSeconds: typeof args.wait_seconds === "number" ? args.wait_seconds : undefined,
+            });
+            break;
+          case "get_reply":
+            result = await this.core.getReply({
+              sessionId: typeof args.session_id === "string" ? args.session_id : undefined,
+              role: args.role as SessionRole | undefined,
+              turnId: typeof args.turn_id === "string" ? args.turn_id : undefined,
+              waitSeconds: typeof args.wait_seconds === "number" ? args.wait_seconds : undefined,
+              includeEvents: Boolean(args.include_events),
+              sinceSeq: typeof args.since_seq === "number" ? args.since_seq : undefined,
+            });
+            break;
+          case "configure_model_defaults":
+            result = await this.core.configureModelDefaults({
+              model: typeof args.model === "string" ? args.model : undefined,
+              defaultEffort: args.default_effort as ReasoningEffort | null | undefined,
+              role: args.role as SessionRole | undefined,
+              roleModel: args.role_model as string | null | undefined,
+              roleEffort: args.role_effort as ReasoningEffort | null | undefined,
+              roleSandbox: args.role_sandbox as SandboxMode | null | undefined,
+            });
+            break;
+          case "respond_codex_request":
+            result = this.core.respondCodexRequest({
+              requestId: String(args.request_id ?? ""),
+              decision: args.decision as "accept" | "acceptForSession" | "decline" | "cancel" | undefined,
+              answers: args.answers as Record<string, string | string[]> | undefined,
+              reply: typeof args.reply === "string" ? args.reply : undefined,
+              success: typeof args.success === "boolean" ? args.success : undefined,
+            });
+            break;
+          case "interrupt_session":
+            result = await this.core.interruptSession({
+              sessionId: typeof args.session_id === "string" ? args.session_id : undefined,
+              role: args.role as SessionRole | undefined,
+              turnId: typeof args.turn_id === "string" ? args.turn_id : undefined,
+            });
+            break;
+          case "bind_role_session":
+            result = this.core.bindRoleSession(
+              args.role as SessionRole,
+              typeof args.session_id === "string" ? args.session_id : null,
+            );
+            break;
+          case "get_bridge_inbox":
+            result = this.core.getBridgeInbox({
+              sinceSeq: typeof args.since_seq === "number" ? args.since_seq : undefined,
+              unreadOnly: Boolean(args.unread_only),
+              sessionId: typeof args.session_id === "string" ? args.session_id : undefined,
+              role: args.role as SessionRole | undefined,
+              limit: typeof args.limit === "number" ? args.limit : undefined,
+              ackUpToSeq: typeof args.ack_up_to_seq === "number" ? args.ack_up_to_seq : undefined,
+            });
+            break;
+          case "app_get_dashboard_state":
+            result = await this.core.getDashboardState({
+              includeArchived: Boolean(args.includeArchived),
+              role: (args.role as SessionRole | "all" | undefined) ?? "all",
+            });
+            break;
+          case "app_get_session_transcript":
+            result = await this.core.getSessionTranscript(
+              String(args.session_id ?? ""),
+              typeof args.limit === "number" ? args.limit : 6,
+            );
+            break;
+          case "app_set_ui_preferences":
+            result = {
+              locale:
+                args.locale !== undefined
+                  ? (this.core.setUiLocale(args.locale as UiLocale | null) ?? null)
+                  : ((await this.core.getDashboardState({ includeArchived: false, role: "all" }))
+                      .uiLocale ?? null),
+            };
             break;
           default:
             sendJson(res, 404, { error: `Unknown reverse tool: ${tool}` });

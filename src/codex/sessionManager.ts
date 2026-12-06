@@ -154,7 +154,7 @@ export const BRIDGE_DYNAMIC_TOOLS: DynamicToolFunctionSpec[] = [
       properties: {
         source_session: { type: "string", description: "Source Codex or AGY session ID, prefix, or role." },
         action: { type: "string", enum: ["handoff", "resume", "review"] },
-        target_platform: { type: "string", enum: ["codex", "agy"] },
+        target_platform: { type: "string", enum: ["codex", "agy", "claude"] },
         target_session: { type: "string" },
         target_role: { type: "string", enum: ["dev", "review", "test"] },
         instructions: { type: "string" },
@@ -194,11 +194,11 @@ export const BRIDGE_DYNAMIC_TOOLS: DynamicToolFunctionSpec[] = [
     type: "function",
     name: "send_peer_message",
     description:
-      "Send a message, progress sync, task, blocker, or reply to ANY peer conversation/session: same-origin Codex (codex:<id>, dev/review/test, new:codex), Antigravity (agy:<id>, new:agy), workflow broadcast (workflow:<wfId>), or broadcast.",
+      "Send a message, progress sync, task, blocker, or reply to ANY peer conversation/session: same-origin Codex (codex:<id>, dev/review/test, new:codex), Antigravity (agy:<id>, new:agy), Claude Desktop (claude:desktop, claude:<id>), workflow broadcast (workflow:<wfId>), or broadcast.",
     inputSchema: {
       type: "object",
       properties: {
-        to: { type: "string", description: "Target peer (agy:<id>, codex:<id>, 6+ char prefix, dev/review/test, workflow:<wfId>, broadcast, new:codex, new:agy)." },
+        to: { type: "string", description: "Target peer (agy:<id>, codex:<id>, claude:<id>, claude:desktop, 6+ char prefix, dev/review/test, workflow:<wfId>, broadcast, new:codex, new:agy)." },
         title: { type: "string", description: "Short summary title." },
         message: { type: "string", description: "Message, progress report, or task instructions." },
         kind: { type: "string", enum: ["message", "task", "progress", "sync", "handoff", "blocker", "reply"] },
@@ -312,7 +312,7 @@ export interface DynamicBridgeDelegate {
   handoffSession(opts: {
     sourceSession: string;
     action: "handoff" | "resume" | "review";
-    targetPlatform?: "codex" | "agy";
+    targetPlatform?: "codex" | "agy" | "claude";
     targetSession?: string;
     targetRole?: SessionRole;
     instructions?: string;
@@ -922,7 +922,7 @@ export class CodexSessionManager extends EventEmitter {
           result = await this.dynamicDelegate.handoffSession({
             sourceSession: String(args.source_session ?? ""),
             action: (args.action as "handoff" | "resume" | "review") ?? "handoff",
-            targetPlatform: args.target_platform as "codex" | "agy" | undefined,
+            targetPlatform: args.target_platform as "codex" | "agy" | "claude" | undefined,
             targetSession: typeof args.target_session === "string" ? args.target_session : undefined,
             targetRole: args.target_role as SessionRole | undefined,
             instructions: typeof args.instructions === "string" ? args.instructions : undefined,

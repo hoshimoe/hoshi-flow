@@ -1,10 +1,24 @@
 {
   "name": "hoshi-flow",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "Cross-agent workflow orchestration and bidirectional MCP App console (Antigravity / Codex / Claude)",
+  "description": "Cross-agent workflow orchestration & same-origin peer messaging MCP App console for Antigravity (AGY), OpenAI Codex, and Claude Desktop",
+  "keywords": [
+    "mcp",
+    "mcp-app",
+    "mcpb",
+    "antigravity",
+    "agy",
+    "codex",
+    "claude-desktop",
+    "multi-agent",
+    "workflow-orchestration",
+    "peer-messaging",
+    "cross-session",
+    "ai-agents"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/hoshimoe/hoshi-flow.git"
@@ -15,6 +29,8 @@
     "build": "node scripts/build.mjs",
     "test": "vitest run",
     "install:plugins": "node scripts/install-plugins.mjs",
+    "package:plugins": "node scripts/package-plugins.mjs",
+    "capture:screenshots": "node scripts/capture-screenshots.mjs",
     "smoke:codex": "node scripts/smoke-test-codex.mjs"
   },
   "dependencies": {

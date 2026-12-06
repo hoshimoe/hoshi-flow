@@ -33,7 +33,7 @@ const LOCK_TIMEOUT_MS = 3_000;
 
 export function resolveSharedDataDir(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env.HOSHI_FLOW_DATA_DIR?.trim() || env.CODEX_BRIDGE_DATA_DIR?.trim();
-  if (configured) return configured;
+  if (configured && !configured.includes("${user_config.")) return configured;
   return path.join(os.homedir(), ".hoshi-flow");
 }
 

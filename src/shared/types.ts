@@ -4,7 +4,7 @@ export type SessionRole = "dev" | "review" | "test";
 
 export type UiLocale = "zh-TW" | "zh-CN" | "en" | "ja";
 
-export type SessionPlatform = "codex" | "agy";
+export type SessionPlatform = "codex" | "agy" | "claude";
 
 export type HandoffAction = "handoff" | "resume" | "review";
 
