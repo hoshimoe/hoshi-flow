@@ -71,6 +71,16 @@ const STROKE_ICONS = {
     '<polygon points="12 2 20.5 7 20.5 17 12 22 3.5 17 3.5 7 12 2"/><polyline points="8.5 9.5 11.5 12 8.5 14.5"/><line x1="13" y1="14.5" x2="16" y2="14.5"/>',
   agentClaude:
     '<line x1="12" y1="3" x2="12" y2="21"/><line x1="4.2" y1="7.5" x2="19.8" y2="16.5"/><line x1="19.8" y1="7.5" x2="4.2" y2="16.5"/><circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/>',
+  plus:
+    '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+  play:
+    '<polygon points="6 4 20 12 6 20 6 4"/>',
+  radio:
+    '<circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49"/><path d="M7.76 16.24a6 6 0 0 1 0-8.49"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M4.93 19.07a10 10 0 0 1 0-14.14"/>',
+  checkCircle:
+    '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>',
+  gitBranch:
+    '<line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
 } as const;
 
 export type IconName = keyof typeof STROKE_ICONS | "brand";

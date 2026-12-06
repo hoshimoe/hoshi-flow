@@ -18,7 +18,7 @@ const codexMarketplaceName = "hoshimoe-local";
 const codexMarketplaceDir = path.join(homeDir, ".codex", "marketplaces", codexMarketplaceName);
 const codexPluginSrcDir = path.join(codexMarketplaceDir, "plugins", "hoshi-flow");
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 
 const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
   <defs>
@@ -43,6 +43,7 @@ function ensureBuildArtifacts() {
   const required = [
     path.join(distDir, "hoshi-flow-server.mjs"),
     path.join(distDir, "hoshi-flow-codex-mcp.mjs"),
+    path.join(distDir, "hoshi-flow-hook.mjs"),
     path.join(distDir, "ui", "app.html"),
   ];
   for (const file of required) {
@@ -119,9 +120,9 @@ function installAgyPlugin() {
       "Cross-agent workflow orchestration and bidirectional MCP App console (Antigravity / Codex / Claude).",
     logo: "assets/logo.svg",
     suggestedPrompts: [
-      "列出目前的 Codex 會話與 AGY 對話 ID 並開啟 Hoshi Flow 控制面板",
-      "指定 6astra (xhigh) 派發複雜開發任務，完成後交由審查會話做獨立審查",
-      "從指定的會話 ID 交接或續接工作，並整理不再需要的封存會話",
+      "開啟 Hoshi Flow 控制面板，檢視所有 AGY 對話、Codex 會話與進行中工作流",
+      "建立一個 feature_dev 工作流並依序派發開發（6astra/xhigh）、獨立審查與測試任務",
+      "向另一個 AGY 對話（agy:<id>）傳送進度同步訊息並請它協作處理子任務",
     ],
   };
 
@@ -140,58 +141,98 @@ function installAgyPlugin() {
           list_sessions: { eager: true },
           send_message: { eager: true },
           get_reply: { eager: true },
+          send_peer_message: { eager: true },
+          get_peer_messages: { eager: true },
         },
       },
     },
   };
 
+  const hooksConfig = {
+    "hoshi-flow-peer-bus": {
+      SessionStart: [
+        {
+          type: "command",
+          command: "node ./dist/hoshi-flow-hook.mjs",
+          timeout: 5,
+        },
+      ],
+      PreInvocation: [
+        {
+          type: "command",
+          command: "node ./dist/hoshi-flow-hook.mjs",
+          timeout: 5,
+        },
+      ],
+      Stop: [
+        {
+          type: "command",
+          command: "node ./dist/hoshi-flow-hook.mjs",
+          timeout: 5,
+        },
+      ],
+    },
+  };
+
   const agySkill = `---
 name: hoshi-flow
-description: Orchestrate cross-agent dev, review, and test workflows bidirectionally via the Hoshi Flow MCP App Server. Use when delegating implementation, code review, or test runs to Codex, handing off by session ID across AGY and Codex, archiving sessions, configuring model/effort defaults, or handling agent questions and approval requests.
+description: Orchestrate cross-agent and same-origin (AGY↔AGY, Codex↔Codex, AGY↔Codex) messaging, progress sync, and multi-stage workflows via the Hoshi Flow MCP App Server. Use when sending peer messages between AGY conversations, running stateful multi-agent workflows, delegating dev/review/test tasks to Codex, handing off by session ID, archiving sessions, or configuring model/effort defaults.
 ---
 
-# Hoshi Flow 跨 Agent 工作流編排指南
+# Hoshi Flow 跨 Agent 與同來源工作流編排指南
 
-透過 \`hoshi-flow_flow\` MCP Server，由 Antigravity (Gemini) 擔任主控（規劃與決策），並將實作、審查與測試工作分派至三個獨立角色會話：
+透過 \`hoshi-flow_flow\` MCP Server 與 Antigravity 生命週期 Hook，Hoshi Flow 提供兩大核心能力：**同來源／跨平台同儕通訊匯流排（Peer Bus）**與**有狀態多 Agent 工作流引擎（Workflow Engine）**。
+
+## 1. 同來源對話互傳訊息（AGY ↔ AGY、Codex ↔ Codex、AGY ↔ Codex）
+
+- Antigravity 原生不支援兩個 AGY 對話直接互傳訊息；Hoshi Flow 透過 \`send_peer_message\` / \`get_peer_messages\` 與內建生命週期 Hook（\`SessionStart\` / \`PreInvocation\` / \`Stop\`）補齊此能力：
+  - \`SessionStart\` 會自動註冊目前對話為 \`agy:<conversationId>\` 並告知自身 ID。
+  - 呼叫 \`send_peer_message(from_session="agy:<self>", to="agy:<target>", kind="message"|"task"|"progress"|"sync"|"blocker"|"reply", title, message)\` 即可向另一個 AGY 對話傳訊或派發任務。
+  - 目標 AGY 對話會在下一次 \`PreInvocation\` 或回合結束（高優先／任務訊號於 \`Stop\` 觸發一次續跑）自動收到注入訊息，亦可隨時呼叫 \`get_peer_messages(session_ref="agy:<self>", wait_seconds=...)\` 主動拉取或等待。
+  - 亦支援目標為 \`codex:<id>\`、\`dev\` / \`review\` / \`test\`、\`new:codex\`、\`new:agy\`、\`workflow:<wfId>\` 與 \`broadcast\`。
+
+## 2. 有狀態多 Agent 工作流（Workflow Engine）
+
+- \`create_workflow(title, goal, template="feature_dev"|"bugfix"|"parallel_review"|"custom", owner="agy:<self>", cwd, tasks?)\`：建立具階段與相依性（\`depends_on\`）的工作流。
+- \`dispatch_workflow_task(workflow_id, task_id, target?, model?, effort?, instructions?)\`：檢查上游相依性皆已 \`done\` 後，自動組裝目標、上游成果摘要與檔案清單派發給 Codex 角色會話或 AGY 對話。
+- \`update_workflow_task(workflow_id, task_id, status, progress_pct?, result_summary?, files?)\`：回報任務進度／成果，系統會自動向工作流頻道廣播、通知 \`owner\`，並即時通知新解除阻塞的下游任務負責人。
+- \`get_workflow(workflow_id?)\`：檢視工作流總進度、可派發任務（\`readyTaskIds\`）與近期同步訊息。
+
+## 3. Codex 角色會話與模型／Effort 預設
 
 - **開發會話（\`dev\`）**：預設 \`gpt-6.2-sol\` · effort \`high\` · \`workspace-write\` · \`auto_review\`
 - **審查會話（\`review\`）**：預設 \`gpt-6.2-astra\` · effort \`xhigh\` · \`read-only\` · \`auto_review\`（支援 \`mode="review"\` 呼叫 \`review/start\`）
 - **測試會話（\`test\`）**：預設 \`gpt-6.2-sol\` · effort \`high\` · \`workspace-write\` · \`auto_review\`
+- 支援常用簡寫（\`6astra\` → \`gpt-6-astra\`、\`6.2astra\` → \`gpt-6.2-astra\`、\`6.2sol\` → \`gpt-6.2-sol\`），Effort 優先順序：**本次 \`effort\`** → **模型預設（\`configure_model_defaults\`）** → **角色預設** → **內建預設**。
 
-## 模型簡寫與 Effort 優先順序
+## 4. 跨會話 ID 交接與封存
 
-- \`send_message\`、\`handoff_session\` 與 \`configure_model_defaults\` 皆支援常用簡寫（如 \`6astra\` → \`gpt-6-astra\`、\`6.2astra\` → \`gpt-6.2-astra\`、\`6.2sol\` → \`gpt-6.2-sol\`）。
-- Effort 解析順序：**本次派發 \`effort\`** → **模型預設 effort（\`configure_model_defaults\`）** → **角色預設 effort** → **內建預設**。
-
-## 跨會話 ID 交接、續接與審查
-
-- 呼叫 \`list_sessions\`（Codex 會話）或 \`list_agy_conversations\`（AGY 對話）取得完整 UUID 與 8 碼短前綴。
-- 支援格式：完整 UUID、至少 6 碼唯一前綴、\`codex:<id>\`、\`agy:<id>\` 或角色別名（\`dev\` / \`review\` / \`test\`）。
-- 呼叫 \`get_session_context(session_ref)\` 讀取任意來源會話的近期回合與修改檔案摘要。
-- 呼叫 \`handoff_session(source_session, action="handoff"|"resume"|"review", target_role, model, effort, instructions)\` 直接跨會話交接、續接或啟動獨立審查。
-
-## 封存與鎖定釋放
-
-- 回合結束並閒置後，伺服器會自動釋放 writer lock，使 Codex Desktop 與控制台皆可直接封存會話。
-- 呼叫 \`archive_session(session_id | role)\` 封存並解除角色綁定；呼叫 \`unarchive_session(session_id)\` 取消封存。
+- 呼叫 \`list_sessions\`（Codex）或 \`list_agy_conversations\`（AGY）取得完整 UUID 與 8 碼短前綴；支援 \`get_session_context\` 與 \`handoff_session\` 跨會話交接、續接或獨立審查。
+- 呼叫 \`archive_session\` / \`unarchive_session\` 安全釋放鎖定並封存或恢復會話。
 `;
 
-  const agyRule = `# Hoshi Flow 跨 Agent 協作規範
+  const agyRule = `# Hoshi Flow 跨 Agent 與同儕協作規範
 
+- 進行跨會話（AGY↔AGY、Codex↔Codex、AGY↔Codex）傳訊、進度同步或任務派發時，優先使用 \`hoshi-flow_flow\` 的 \`send_peer_message\`、\`get_peer_messages\` 與工作流工具（\`create_workflow\`、\`get_workflow\`、\`dispatch_workflow_task\`、\`update_workflow_task\`）。
 - 委派 Codex 進行開發、獨立審查或測試時，優先透過 \`hoshi-flow_flow\` 的 \`list_sessions\`、\`send_message\`、\`get_reply\`、\`handoff_session\`、\`archive_session\`、\`configure_model_defaults\` 與 \`respond_codex_request\` 協作。
 - 開發（\`dev\`）、審查（\`review\`）與測試（\`test\`）應維持各自獨立的角色會話，審查會話預設維持 \`read-only\`。
-- 使用者指定模型／推理強度（例如 \`6astra high/xhigh\`）或指定會話 ID 進行交接、續接、審查時，應明確傳遞對應的 \`model\`、\`effort\` 與 \`source_session\` / \`session_id\`。
+- 使用者指定模型／推理強度（例如 \`6astra high/xhigh\`）或指定會話 ID 進行交接、續接、審查或同儕傳訊時，應明確傳遞對應的 \`model\`、\`effort\` 與 \`source_session\` / \`session_id\` / \`to\`。
 - 收到 \`pendingRequests\` 中涉及高風險操作、產品取捨或權限變更的項目時，不得自行盲目核准，應依現有授權審慎裁決或請示使用者。
 `;
 
   writeText(path.join(agyPluginDir, "plugin.json"), JSON.stringify(pluginJson, null, 2));
   writeText(path.join(agyPluginDir, "mcp_config.json"), JSON.stringify(mcpConfig, null, 2));
+  writeText(path.join(agyPluginDir, "hooks.json"), JSON.stringify(hooksConfig, null, 2));
   writeText(path.join(agyPluginDir, "assets", "logo.svg"), LOGO_SVG);
   writeText(path.join(agyPluginDir, "skills", "hoshi-flow", "SKILL.md"), agySkill);
   writeText(path.join(agyPluginDir, "rules", "AGENTS.md"), agyRule);
   copyFile(
     path.join(distDir, "hoshi-flow-server.mjs"),
     path.join(agyPluginDir, "dist", "hoshi-flow-server.mjs"),
+  );
+  copyFile(
+    path.join(distDir, "hoshi-flow-hook.mjs"),
+    path.join(agyPluginDir, "dist", "hoshi-flow-hook.mjs"),
   );
   copyFile(
     path.join(distDir, "ui", "app.html"),
@@ -279,20 +320,24 @@ function installCodexPlugin() {
 
   const codexSkill = `---
 name: hoshi-flow
-description: Communicate from Codex sessions back to the Antigravity (AGY / Gemini) Orchestrator via the hoshi_flow MCP server. Use when reporting milestones, sharing review/test findings, escalating decisions, reading or handing off by AGY/Codex session ID, archiving sessions, or coordinating with sibling dev/review/test sessions.
+description: Communicate from Codex sessions back to Antigravity (AGY / Gemini) or sibling Codex sessions via the hoshi_flow MCP server. Use when sending peer messages/tasks (Codex↔Codex or Codex↔AGY), updating or dispatching workflow tasks, reporting milestones, sharing review/test findings, escalating decisions, reading or handing off by session ID, or archiving sessions.
 ---
 
-# Hoshi Flow 雙向工作流與跨會話交接指南
+# Hoshi Flow 雙向工作流與同儕協作指南
 
-本插件提供 \`hoshi_flow\` MCP 工具，讓你在 Codex Desktop 或 CLI 會話中直接與 Antigravity（Gemini 主控）雙向通訊並以會話 ID 跨會話協作：
+本插件提供 \`hoshi_flow\` MCP 工具，讓你在 Codex Desktop 或 CLI 會話中直接與其他 Codex 會話、Antigravity（AGY / Gemini）對話以及多 Agent 工作流雙向協作：
 
+## 同儕通訊與多 Agent 工作流
+- \`send_peer_message\`：向任意同來源 Codex 會話（\`codex:<id>\` / \`dev\` / \`review\` / \`test\` / \`new:codex\`）、AGY 對話（\`agy:<id>\` / \`new:agy\`）、工作流頻道（\`workflow:<wfId>\`）或 \`broadcast\` 傳送訊息、進度同步或任務派發。
+- \`get_peer_messages\`：讀取或長輪詢（\`wait_seconds\`）指定會話或工作流的同儕訊息，並可透過 \`ack_up_to_seq\` 標記已讀。
+- \`create_workflow\` / \`get_workflow\` / \`dispatch_workflow_task\` / \`update_workflow_task\`：建立、派發並追蹤具階段與相依關係的多 Agent 工作流，回報任務成果時會自動通知 owner 與下游解鎖任務。
+
+## 經典主控回報與跨會話操作
 - \`notify_orchestrator\`：非阻塞回報進度（\`progress\`）、審查發現（\`finding\`）、阻塞（\`blocker\`）、交接（\`handoff\`）或完成摘要（\`completed\`）。
 - \`ask_orchestrator\`：遇到需要 Gemini 或使用者拍板的設計／範圍／風險決策時提出問題，並可等待即時回覆。
 - \`pull_orchestrator_reply\`：查詢先前 \`ask_orchestrator\` 的主控回覆或讀取最新指示。
-- \`list_bridge_sessions\`：檢視目前工作流中開發／審查／測試會話與完整／短碼 ID。
-- \`list_agy_conversations\`：列出本機 AGY (Gemini) 對話清單與 \`agy:<id>\` ID。
-- \`get_session_context\`：依任意 Codex 或 AGY 會話 ID（支援前綴、\`codex:<id>\`、\`agy:<id>\` 或角色）讀取近期回合、修改檔案與交接摘要。
-- \`handoff_session\`：指定來源會話 ID 進行交接（\`handoff\`）、續接（\`resume\`）或獨立審查（\`review\`），並可指定目標角色、模型（如 \`6astra\`）與 \`effort\`（如 \`high\` / \`xhigh\`）。
+- \`list_bridge_sessions\` / \`list_agy_conversations\`：檢視 Codex 角色會話與本機 AGY 對話清單與完整／短碼 ID。
+- \`get_session_context\` / \`handoff_session\`：依任意會話 ID 讀取上下文並進行交接、續接或獨立審查。
 - \`archive_session\` / \`unarchive_session\`：封存或取消封存指定 Codex 會話（自動先釋放 writer lock）。
 `;
 

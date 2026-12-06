@@ -39,7 +39,18 @@ await esbuild.build({
   },
 });
 
-// 3. Bundle MCP App UI into a single CSP-compliant self-contained HTML document
+// 3. Bundle Antigravity lifecycle hook (SessionStart / PreInvocation / Stop)
+await esbuild.build({
+  entryPoints: [path.join(rootDir, "src", "hooks", "agyHook.ts")],
+  outfile: path.join(distDir, "hoshi-flow-hook.mjs"),
+  bundle: true,
+  platform: "node",
+  target: "node22",
+  format: "esm",
+  sourcemap: false,
+});
+
+// 4. Bundle MCP App UI into a single CSP-compliant self-contained HTML document
 const uiJsResult = await esbuild.build({
   entryPoints: [path.join(rootDir, "src", "ui", "app.ts")],
   bundle: true,
@@ -76,6 +87,7 @@ fs.writeFileSync(htmlOutPath, singleFileHtml, "utf8");
 const stats = [
   "hoshi-flow-server.mjs",
   "hoshi-flow-codex-mcp.mjs",
+  "hoshi-flow-hook.mjs",
   path.join("ui", "app.html"),
 ].map((rel) => {
   const full = path.join(distDir, rel);

@@ -3,14 +3,18 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import type { BridgeCore } from "./bridgeCore.js";
+import type { BridgeCore, WorkflowTaskInput } from "./bridgeCore.js";
 import type {
   BridgeMessageKind,
   HandoffAction,
+  PeerMessageKind,
   ReasoningEffort,
   SandboxMode,
   SessionPlatform,
   SessionRole,
+  WorkflowStatus,
+  WorkflowTaskStatus,
+  WorkflowTemplate,
 } from "../shared/types.js";
 
 export interface CodexReverseHttpOptions {
@@ -26,6 +30,38 @@ const ACTION_ENUM = z.enum(["handoff", "resume", "review"]);
 const PLATFORM_ENUM = z.enum(["codex", "agy"]);
 const EFFORT_ENUM = z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const SANDBOX_ENUM = z.enum(["read-only", "workspace-write", "danger-full-access"]);
+const PEER_KIND_ENUM = z.enum([
+  "message",
+  "task",
+  "progress",
+  "sync",
+  "handoff",
+  "blocker",
+  "reply",
+]);
+const PRIORITY_ENUM = z.enum(["normal", "high"]);
+const WORKFLOW_TEMPLATE_ENUM = z.enum(["custom", "feature_dev", "bugfix", "parallel_review"]);
+const WORKFLOW_STATUS_ENUM = z.enum(["active", "paused", "completed", "archived"]);
+const WORKFLOW_TASK_STATUS_ENUM = z.enum([
+  "pending",
+  "in_progress",
+  "blocked",
+  "in_review",
+  "done",
+  "failed",
+]);
+const WORKFLOW_TASK_INPUT_SCHEMA = z.object({
+  task_id: z.string().min(1).optional(),
+  title: z.string().min(1),
+  description: z.string().optional(),
+  stage: z.string().optional(),
+  assignee: z.string().optional(),
+  assignee_platform: PLATFORM_ENUM.optional(),
+  role: ROLE_ENUM.optional(),
+  model: z.string().optional(),
+  effort: EFFORT_ENUM.optional(),
+  depends_on: z.array(z.string()).optional(),
+});
 
 function registerCodexReverseTools(server: McpServer, core: BridgeCore): void {
   server.registerTool(
@@ -261,6 +297,261 @@ function registerCodexReverseTools(server: McpServer, core: BridgeCore): void {
       };
     },
   );
+
+  server.registerTool(
+    "send_peer_message",
+    {
+      title: "同來源／跨平台傳訊與派發任務",
+      description:
+        "向任意 Codex 會話（codex:<id> / dev / review / test / new:codex）、AGY 對話（agy:<id> / new:agy）、工作流頻道（workflow:<wfId>）或全體廣播（broadcast）傳送訊息、進度同步或任務。",
+      inputSchema: {
+        to: z.string().min(1),
+        title: z.string().min(1),
+        message: z.string().min(1),
+        kind: PEER_KIND_ENUM.optional(),
+        priority: PRIORITY_ENUM.optional(),
+        from_session: z.string().optional(),
+        from_label: z.string().optional(),
+        workflow_id: z.string().optional(),
+        task_id: z.string().optional(),
+        files: z.array(z.string()).optional(),
+        artifacts: z.array(z.string()).optional(),
+        reply_to_id: z.string().optional(),
+        requires_reply: z.boolean().optional(),
+        deliver_live: z.boolean().optional(),
+        cwd: z.string().optional(),
+        model: z.string().optional(),
+        effort: EFFORT_ENUM.optional(),
+        sandbox: SANDBOX_ENUM.optional(),
+        wait_seconds: z.number().min(0).max(300).optional(),
+      },
+    },
+    async (args) => {
+      const result = await core.sendPeerMessage({
+        fromSession: args.from_session,
+        fromLabel: args.from_label,
+        to: args.to,
+        title: args.title,
+        message: args.message,
+        kind: args.kind as PeerMessageKind | undefined,
+        priority: args.priority,
+        workflowId: args.workflow_id,
+        taskId: args.task_id,
+        files: args.files,
+        artifacts: args.artifacts,
+        replyToId: args.reply_to_id,
+        requiresReply: args.requires_reply,
+        deliverLive: args.deliver_live,
+        cwd: args.cwd,
+        model: args.model,
+        effort: args.effort as ReasoningEffort | undefined,
+        sandbox: args.sandbox as SandboxMode | undefined,
+        waitSeconds: args.wait_seconds,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  server.registerTool(
+    "get_peer_messages",
+    {
+      title: "讀取／等待同儕訊息",
+      description: "讀取或長輪詢指定會話或工作流的同儕訊息與進度同步。",
+      inputSchema: {
+        session_ref: z.string().optional(),
+        workflow_id: z.string().optional(),
+        unread_only: z.boolean().optional(),
+        since_seq: z.number().int().min(0).optional(),
+        ack_up_to_seq: z.number().int().min(0).optional(),
+        wait_seconds: z.number().min(0).max(120).optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      },
+    },
+    async (args) => {
+      const result = await core.getPeerMessages({
+        sessionRef: args.session_ref,
+        workflowId: args.workflow_id,
+        unreadOnly: args.unread_only,
+        sinceSeq: args.since_seq,
+        ackUpToSeq: args.ack_up_to_seq,
+        waitSeconds: args.wait_seconds,
+        limit: args.limit,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  server.registerTool(
+    "create_workflow",
+    {
+      title: "建立多 Agent 工作流",
+      description: "建立包含階段、負責人與相依性（depends_on）的多 Agent 協作工作流。",
+      inputSchema: {
+        title: z.string().min(1),
+        goal: z.string().min(1),
+        template: WORKFLOW_TEMPLATE_ENUM.optional(),
+        cwd: z.string().optional(),
+        owner: z.string().optional(),
+        participants: z.array(z.string()).optional(),
+        tasks: z.array(WORKFLOW_TASK_INPUT_SCHEMA).optional(),
+      },
+    },
+    async (args) => {
+      const mappedTasks: WorkflowTaskInput[] | undefined = args.tasks?.map((t) => ({
+        taskId: t.task_id,
+        title: t.title,
+        description: t.description,
+        stage: t.stage,
+        assignee: t.assignee,
+        assigneePlatform: t.assignee_platform as SessionPlatform | undefined,
+        role: t.role as SessionRole | undefined,
+        model: t.model,
+        effort: t.effort as ReasoningEffort | undefined,
+        dependsOn: t.depends_on,
+      }));
+      const result = await core.createWorkflow({
+        title: args.title,
+        goal: args.goal,
+        template: args.template as WorkflowTemplate | undefined,
+        cwd: args.cwd,
+        owner: args.owner,
+        participants: args.participants,
+        tasks: mappedTasks,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  server.registerTool(
+    "get_workflow",
+    {
+      title: "檢視工作流狀態",
+      description: "列出所有進行中工作流，或檢視指定工作流的任務進度與近期同步訊息。",
+      inputSchema: {
+        workflow_id: z.string().optional(),
+        include_archived: z.boolean().optional(),
+      },
+    },
+    async (args) => {
+      const result = core.getWorkflow({
+        workflowId: args.workflow_id,
+        includeArchived: args.include_archived,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        structuredContent: result,
+      };
+    },
+  );
+
+  server.registerTool(
+    "update_workflow_task",
+    {
+      title: "更新工作流任務進度",
+      description: "回報任務狀態、進度、摘要與檔案，並自動廣播及通知新解鎖下游任務負責人。",
+      inputSchema: {
+        workflow_id: z.string().min(1),
+        task_id: z.string().min(1),
+        status: WORKFLOW_TASK_STATUS_ENUM.optional(),
+        workflow_status: WORKFLOW_STATUS_ENUM.optional(),
+        progress_pct: z.number().min(0).max(100).optional(),
+        progress_note: z.string().optional(),
+        result_summary: z.string().optional(),
+        files: z.array(z.string()).optional(),
+        artifacts: z.array(z.string()).optional(),
+        assignee: z.string().optional(),
+        role: ROLE_ENUM.optional(),
+        model: z.string().optional(),
+        effort: EFFORT_ENUM.optional(),
+        updated_by: z.string().optional(),
+        add_task: WORKFLOW_TASK_INPUT_SCHEMA.optional(),
+      },
+    },
+    async (args) => {
+      const addTask: WorkflowTaskInput | undefined = args.add_task
+        ? {
+            taskId: args.add_task.task_id,
+            title: args.add_task.title,
+            description: args.add_task.description,
+            stage: args.add_task.stage,
+            assignee: args.add_task.assignee,
+            assigneePlatform: args.add_task.assignee_platform as SessionPlatform | undefined,
+            role: args.add_task.role as SessionRole | undefined,
+            model: args.add_task.model,
+            effort: args.add_task.effort as ReasoningEffort | undefined,
+            dependsOn: args.add_task.depends_on,
+          }
+        : undefined;
+      const result = await core.updateWorkflowTask({
+        workflowId: args.workflow_id,
+        taskId: args.task_id === "_workflow" ? "" : args.task_id,
+        status: args.status as WorkflowTaskStatus | undefined,
+        workflowStatus: args.workflow_status as WorkflowStatus | undefined,
+        progressPct: args.progress_pct,
+        progressNote: args.progress_note,
+        resultSummary: args.result_summary,
+        files: args.files,
+        artifacts: args.artifacts,
+        assignee: args.assignee,
+        role: args.role as SessionRole | undefined,
+        model: args.model,
+        effort: args.effort as ReasoningEffort | undefined,
+        updatedBy: args.updated_by,
+        addTask,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  server.registerTool(
+    "dispatch_workflow_task",
+    {
+      title: "派發工作流任務",
+      description: "派發已就緒的工作流任務至目標 Codex 會話／角色或 AGY 對話。",
+      inputSchema: {
+        workflow_id: z.string().min(1),
+        task_id: z.string().min(1),
+        target: z.string().optional(),
+        instructions: z.string().optional(),
+        model: z.string().optional(),
+        effort: EFFORT_ENUM.optional(),
+        sandbox: SANDBOX_ENUM.optional(),
+        force: z.boolean().optional(),
+        dispatched_by: z.string().optional(),
+        wait_seconds: z.number().min(0).max(300).optional(),
+      },
+    },
+    async (args) => {
+      const result = await core.dispatchWorkflowTask({
+        workflowId: args.workflow_id,
+        taskId: args.task_id,
+        target: args.target,
+        instructions: args.instructions,
+        model: args.model,
+        effort: args.effort as ReasoningEffort | undefined,
+        sandbox: args.sandbox as SandboxMode | undefined,
+        force: args.force,
+        dispatchedBy: args.dispatched_by,
+        waitSeconds: args.wait_seconds,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    },
+  );
 }
 
 function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -387,7 +678,7 @@ export class CodexReverseHttpServer {
 
     // Unauthenticated health probe returns minimal non-sensitive status.
     if (req.method === "GET" && reqUrl.pathname === "/healthz") {
-      sendJson(res, 200, { ok: true, service: "codex-agy-bridge" });
+      sendJson(res, 200, { ok: true, service: "hoshi-flow" });
       return;
     }
 
@@ -414,8 +705,8 @@ export class CodexReverseHttpServer {
         }
 
         const mcpServer = new McpServer({
-          name: "agy-bridge-reverse",
-          version: "0.2.0",
+          name: "hoshi-flow-reverse",
+          version: "0.3.0",
         });
         registerCodexReverseTools(mcpServer, this.core);
 
@@ -539,6 +830,105 @@ export class CodexReverseHttpServer {
             result = await this.core.unarchiveSession({
               sessionId: String(args.session_id ?? ""),
               bindRole: args.bind_role as SessionRole | undefined,
+            });
+            break;
+          case "send_peer_message":
+            result = await this.core.sendPeerMessage({
+              fromSession: typeof args.from_session === "string" ? args.from_session : undefined,
+              fromLabel: typeof args.from_label === "string" ? args.from_label : undefined,
+              to: String(args.to ?? ""),
+              title: String(args.title ?? ""),
+              message: String(args.message ?? ""),
+              kind: args.kind as PeerMessageKind | undefined,
+              priority: args.priority as "normal" | "high" | undefined,
+              workflowId: typeof args.workflow_id === "string" ? args.workflow_id : undefined,
+              taskId: typeof args.task_id === "string" ? args.task_id : undefined,
+              files: Array.isArray(args.files) ? args.files.map(String) : undefined,
+              artifacts: Array.isArray(args.artifacts) ? args.artifacts.map(String) : undefined,
+              replyToId: typeof args.reply_to_id === "string" ? args.reply_to_id : undefined,
+              requiresReply: typeof args.requires_reply === "boolean" ? args.requires_reply : undefined,
+              deliverLive: typeof args.deliver_live === "boolean" ? args.deliver_live : undefined,
+              cwd: typeof args.cwd === "string" ? args.cwd : undefined,
+              model: typeof args.model === "string" ? args.model : undefined,
+              effort: args.effort as ReasoningEffort | undefined,
+              sandbox: args.sandbox as SandboxMode | undefined,
+              waitSeconds: typeof args.wait_seconds === "number" ? args.wait_seconds : undefined,
+            });
+            break;
+          case "get_peer_messages":
+            result = await this.core.getPeerMessages({
+              sessionRef: typeof args.session_ref === "string" ? args.session_ref : undefined,
+              workflowId: typeof args.workflow_id === "string" ? args.workflow_id : undefined,
+              unreadOnly: typeof args.unread_only === "boolean" ? args.unread_only : undefined,
+              sinceSeq: typeof args.since_seq === "number" ? args.since_seq : undefined,
+              ackUpToSeq: typeof args.ack_up_to_seq === "number" ? args.ack_up_to_seq : undefined,
+              waitSeconds: typeof args.wait_seconds === "number" ? args.wait_seconds : undefined,
+              limit: typeof args.limit === "number" ? args.limit : undefined,
+            });
+            break;
+          case "create_workflow":
+            result = await this.core.createWorkflow({
+              title: String(args.title ?? ""),
+              goal: String(args.goal ?? ""),
+              template: args.template as WorkflowTemplate | undefined,
+              cwd: typeof args.cwd === "string" ? args.cwd : undefined,
+              owner: typeof args.owner === "string" ? args.owner : undefined,
+              participants: Array.isArray(args.participants)
+                ? args.participants.map(String)
+                : undefined,
+              tasks: Array.isArray(args.tasks)
+                ? (args.tasks as Array<Record<string, unknown>>).map((t) => ({
+                    taskId: typeof t.task_id === "string" ? t.task_id : undefined,
+                    title: String(t.title ?? ""),
+                    description: typeof t.description === "string" ? t.description : undefined,
+                    stage: typeof t.stage === "string" ? t.stage : undefined,
+                    assignee: typeof t.assignee === "string" ? t.assignee : undefined,
+                    assigneePlatform: t.assignee_platform as SessionPlatform | undefined,
+                    role: t.role as SessionRole | undefined,
+                    model: typeof t.model === "string" ? t.model : undefined,
+                    effort: t.effort as ReasoningEffort | undefined,
+                    dependsOn: Array.isArray(t.depends_on) ? t.depends_on.map(String) : undefined,
+                  }))
+                : undefined,
+            });
+            break;
+          case "get_workflow":
+            result = this.core.getWorkflow({
+              workflowId: typeof args.workflow_id === "string" ? args.workflow_id : undefined,
+              includeArchived:
+                typeof args.include_archived === "boolean" ? args.include_archived : false,
+            });
+            break;
+          case "update_workflow_task":
+            result = await this.core.updateWorkflowTask({
+              workflowId: String(args.workflow_id ?? ""),
+              taskId: args.task_id === "_workflow" ? "" : String(args.task_id ?? ""),
+              status: args.status as WorkflowTaskStatus | undefined,
+              workflowStatus: args.workflow_status as WorkflowStatus | undefined,
+              progressPct: typeof args.progress_pct === "number" ? args.progress_pct : undefined,
+              progressNote: typeof args.progress_note === "string" ? args.progress_note : undefined,
+              resultSummary: typeof args.result_summary === "string" ? args.result_summary : undefined,
+              files: Array.isArray(args.files) ? args.files.map(String) : undefined,
+              artifacts: Array.isArray(args.artifacts) ? args.artifacts.map(String) : undefined,
+              assignee: typeof args.assignee === "string" ? args.assignee : undefined,
+              role: args.role as SessionRole | undefined,
+              model: typeof args.model === "string" ? args.model : undefined,
+              effort: args.effort as ReasoningEffort | undefined,
+              updatedBy: typeof args.updated_by === "string" ? args.updated_by : undefined,
+            });
+            break;
+          case "dispatch_workflow_task":
+            result = await this.core.dispatchWorkflowTask({
+              workflowId: String(args.workflow_id ?? ""),
+              taskId: String(args.task_id ?? ""),
+              target: typeof args.target === "string" ? args.target : undefined,
+              instructions: typeof args.instructions === "string" ? args.instructions : undefined,
+              model: typeof args.model === "string" ? args.model : undefined,
+              effort: args.effort as ReasoningEffort | undefined,
+              sandbox: args.sandbox as SandboxMode | undefined,
+              force: typeof args.force === "boolean" ? args.force : false,
+              dispatchedBy: typeof args.dispatched_by === "string" ? args.dispatched_by : undefined,
+              waitSeconds: typeof args.wait_seconds === "number" ? args.wait_seconds : undefined,
             });
             break;
           default:

@@ -8,18 +8,25 @@ import type {
   BridgeMessageKind,
   BridgeMessageSource,
   BridgeStateFile,
+  PeerDeliveryStatus,
+  PeerMessage,
+  PeerMessageKind,
   PendingRequest,
   ReasoningEffort,
+  RegisteredPeer,
   RoleDefaultOverride,
   RuntimeEndpointInfo,
   SandboxMode,
   SessionRole,
   UiLocale,
+  WorkflowRun,
 } from "./types.js";
 import { normalizeModelAlias } from "./roles.js";
 
 const MAX_INBOX_MESSAGES = 500;
+const MAX_PEER_MESSAGES = 600;
 const MAX_PENDING_QUESTIONS = 200;
+const MAX_PEERS = 200;
 const LOCK_STALE_MS = 15_000;
 const LOCK_RETRY_MS = 15;
 const LOCK_TIMEOUT_MS = 3_000;
@@ -34,12 +41,16 @@ function defaultState(): BridgeStateFile {
   return {
     version: 1,
     nextSeq: 1,
+    nextPeerSeq: 1,
     roleBindings: {},
     sessionRoles: {},
     inbox: [],
     pendingQuestions: {},
     modelDefaultEfforts: {},
     roleDefaults: {},
+    peers: {},
+    peerMessages: [],
+    workflows: {},
   };
 }
 
@@ -91,6 +102,25 @@ export interface AddMessageInput {
   files?: string[];
   suggestedNextAction?: string;
   requestId?: string;
+}
+
+export interface AddPeerMessageInput {
+  from: string;
+  fromLabel?: string;
+  to: string;
+  toLabel?: string;
+  kind: PeerMessageKind;
+  priority?: "normal" | "high";
+  title: string;
+  message: string;
+  workflowId?: string;
+  taskId?: string;
+  files?: string[];
+  artifacts?: string[];
+  replyToId?: string;
+  requiresReply?: boolean;
+  deliveryStatus?: PeerDeliveryStatus;
+  deliveredTo?: string[];
 }
 
 export class StateStore {
@@ -163,12 +193,19 @@ export class StateStore {
       return {
         version: 1,
         nextSeq: typeof parsed.nextSeq === "number" && parsed.nextSeq >= 1 ? parsed.nextSeq : 1,
+        nextPeerSeq:
+          typeof parsed.nextPeerSeq === "number" && parsed.nextPeerSeq >= 1
+            ? parsed.nextPeerSeq
+            : 1,
         roleBindings: parsed.roleBindings ?? {},
         sessionRoles: parsed.sessionRoles ?? {},
         inbox: Array.isArray(parsed.inbox) ? parsed.inbox : [],
         pendingQuestions: parsed.pendingQuestions ?? {},
         modelDefaultEfforts: parsed.modelDefaultEfforts ?? {},
         roleDefaults: parsed.roleDefaults ?? {},
+        peers: parsed.peers ?? {},
+        peerMessages: Array.isArray(parsed.peerMessages) ? parsed.peerMessages : [],
+        workflows: parsed.workflows ?? {},
         uiLocale:
           parsed.uiLocale === "zh-TW" ||
           parsed.uiLocale === "zh-CN" ||
@@ -189,6 +226,18 @@ export class StateStore {
       // Trim bounded structures before writing.
       if (state.inbox.length > MAX_INBOX_MESSAGES) {
         state.inbox = state.inbox.slice(-MAX_INBOX_MESSAGES);
+      }
+      if (state.peerMessages.length > MAX_PEER_MESSAGES) {
+        state.peerMessages = state.peerMessages.slice(-MAX_PEER_MESSAGES);
+      }
+      const peerIds = Object.keys(state.peers);
+      if (peerIds.length > MAX_PEERS) {
+        const sortedPeers = peerIds
+          .map((id) => state.peers[id])
+          .sort((a, b) => a.lastSeenAt.localeCompare(b.lastSeenAt));
+        for (const p of sortedPeers.slice(0, sortedPeers.length - MAX_PEERS)) {
+          delete state.peers[p.peerId];
+        }
       }
       const questionIds = Object.keys(state.pendingQuestions);
       if (questionIds.length > MAX_PENDING_QUESTIONS) {
@@ -422,6 +471,234 @@ export class StateStore {
   public listPendingQuestions(onlyPending = true): PendingRequest[] {
     const all = Object.values(this.readState().pendingQuestions);
     return onlyPending ? all.filter((q) => q.status === "pending") : all;
+  }
+
+  // --- Peer registry, Peer Bus & Workflow Run persistence ---
+
+  public upsertPeer(
+    input: Omit<RegisteredPeer, "lastSeenAt"> & { lastSeenAt?: string },
+  ): RegisteredPeer {
+    return this.mutateState((state) => {
+      const existing = state.peers[input.peerId];
+      const mergedWorkflows = Array.from(
+        new Set([...(existing?.workflowIds ?? []), ...(input.workflowIds ?? [])]),
+      );
+      const next: RegisteredPeer = {
+        peerId: input.peerId,
+        platform: input.platform,
+        sessionId: input.sessionId,
+        shortId: input.shortId || input.sessionId.slice(0, 8),
+        title: input.title ?? existing?.title,
+        role: input.role ?? existing?.role,
+        cwd: input.cwd ?? existing?.cwd,
+        workspacePaths: input.workspacePaths ?? existing?.workspacePaths,
+        workflowIds: mergedWorkflows.length > 0 ? mergedWorkflows : undefined,
+        lastSeenAt: input.lastSeenAt ?? new Date().toISOString(),
+      };
+      state.peers[input.peerId] = next;
+      return next;
+    });
+  }
+
+  public listPeers(): RegisteredPeer[] {
+    return Object.values(this.readState().peers).sort((a, b) =>
+      b.lastSeenAt.localeCompare(a.lastSeenAt),
+    );
+  }
+
+  private doesMessageMatchTarget(
+    msg: PeerMessage,
+    targetPeer: string,
+    workflows: Record<string, WorkflowRun>,
+  ): boolean {
+    if (targetPeer === "all") return true;
+    if (msg.to === targetPeer) return true;
+    if (targetPeer.startsWith("workflow:")) {
+      const wfId = targetPeer.slice("workflow:".length);
+      return msg.to === targetPeer || msg.workflowId === wfId;
+    }
+    if (msg.to === "broadcast" && msg.from !== targetPeer) return true;
+    if (msg.to.startsWith("workflow:") && msg.from !== targetPeer) {
+      const wfId = msg.to.slice("workflow:".length);
+      const wf = workflows[wfId];
+      if (wf && (wf.owner === targetPeer || wf.participants.includes(targetPeer))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public appendPeerMessage(input: AddPeerMessageInput): PeerMessage {
+    return this.mutateState((state) => {
+      const seq = state.nextPeerSeq++;
+      const now = new Date().toISOString();
+      const status: PeerDeliveryStatus = input.deliveryStatus ?? "queued";
+      const msg: PeerMessage = {
+        id: `pmsg_${crypto.randomUUID()}`,
+        seq,
+        createdAt: now,
+        from: input.from,
+        fromLabel: input.fromLabel,
+        to: input.to,
+        toLabel: input.toLabel,
+        kind: input.kind,
+        priority: input.priority ?? "normal",
+        title: input.title,
+        message: input.message,
+        workflowId: input.workflowId,
+        taskId: input.taskId,
+        files: input.files,
+        artifacts: input.artifacts,
+        replyToId: input.replyToId,
+        requiresReply: input.requiresReply,
+        deliveryStatus: status,
+        deliveredAt: status === "delivered_live" || status === "delivered_hook" ? now : undefined,
+        deliveredTo: input.deliveredTo ? [...input.deliveredTo] : undefined,
+        readBy: [],
+      };
+      state.peerMessages.push(msg);
+      return msg;
+    });
+  }
+
+  public listPeerMessages(opts: {
+    targetPeer?: string;
+    fromPeer?: string;
+    workflowId?: string;
+    unreadOnly?: boolean;
+    sinceSeq?: number;
+    limit?: number;
+  } = {}): { messages: PeerMessage[]; lastSeq: number } {
+    const state = this.readState();
+    let list = state.peerMessages;
+
+    if (typeof opts.sinceSeq === "number") {
+      list = list.filter((m) => m.seq > opts.sinceSeq!);
+    }
+    if (opts.workflowId) {
+      const wfTarget = `workflow:${opts.workflowId}`;
+      list = list.filter((m) => m.workflowId === opts.workflowId || m.to === wfTarget);
+    }
+    if (opts.fromPeer) {
+      list = list.filter((m) => m.from === opts.fromPeer);
+    }
+    if (opts.targetPeer && opts.targetPeer !== "all") {
+      list = list.filter((m) =>
+        this.doesMessageMatchTarget(m, opts.targetPeer!, state.workflows),
+      );
+    }
+    if (opts.unreadOnly) {
+      const reader = opts.targetPeer && opts.targetPeer !== "all" ? opts.targetPeer : null;
+      list = list.filter((m) => {
+        if (m.deliveryStatus === "read") return false;
+        if (reader && Array.isArray(m.readBy) && m.readBy.includes(reader)) return false;
+        return true;
+      });
+    }
+
+    const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
+    return {
+      messages: list.slice(-limit),
+      lastSeq: state.nextPeerSeq - 1,
+    };
+  }
+
+  public claimUndeliveredPeerMessages(
+    targetPeer: string,
+    opts: { highPriorityOnly?: boolean; directOnly?: boolean; limit?: number } = {},
+  ): PeerMessage[] {
+    return this.mutateState((state) => {
+      const now = new Date().toISOString();
+      const maxCount = Math.max(1, Math.min(opts.limit ?? 15, 50));
+      const claimed: PeerMessage[] = [];
+
+      for (const msg of state.peerMessages) {
+        if (msg.from === targetPeer) continue;
+        if (msg.deliveryStatus === "read") continue;
+        if (Array.isArray(msg.readBy) && msg.readBy.includes(targetPeer)) continue;
+        if (Array.isArray(msg.deliveredTo) && msg.deliveredTo.includes(targetPeer)) continue;
+
+        const isDirect = msg.to === targetPeer;
+        if (opts.directOnly && !isDirect) continue;
+        if (!isDirect && !this.doesMessageMatchTarget(msg, targetPeer, state.workflows)) continue;
+
+        // Direct messages already delivered live/hook shouldn't be re-claimed.
+        if (isDirect && msg.deliveryStatus !== "queued") continue;
+
+        if (opts.highPriorityOnly) {
+          const isUrgent =
+            msg.priority === "high" || msg.kind === "task" || msg.kind === "blocker";
+          if (!isUrgent) continue;
+        }
+
+        if (!Array.isArray(msg.deliveredTo)) msg.deliveredTo = [];
+        msg.deliveredTo.push(targetPeer);
+        if (isDirect) {
+          msg.deliveryStatus = "delivered_hook";
+          msg.deliveredAt = now;
+        }
+        claimed.push({ ...msg });
+        if (claimed.length >= maxCount) break;
+      }
+
+      return claimed;
+    });
+  }
+
+  public markPeerMessagesRead(upToSeq: number, targetPeer?: string): number {
+    return this.mutateState((state) => {
+      const now = new Date().toISOString();
+      let count = 0;
+      for (const msg of state.peerMessages) {
+        if (msg.seq > upToSeq) continue;
+        if (targetPeer && targetPeer !== "all") {
+          if (!this.doesMessageMatchTarget(msg, targetPeer, state.workflows)) continue;
+          if (!Array.isArray(msg.readBy)) msg.readBy = [];
+          if (!msg.readBy.includes(targetPeer)) {
+            msg.readBy.push(targetPeer);
+            count += 1;
+          }
+          if (msg.to === targetPeer && msg.deliveryStatus !== "read") {
+            msg.deliveryStatus = "read";
+            msg.readAt = now;
+          }
+        } else if (msg.deliveryStatus !== "read") {
+          msg.deliveryStatus = "read";
+          msg.readAt = now;
+          count += 1;
+        }
+      }
+      return count;
+    });
+  }
+
+  public saveWorkflow(workflow: WorkflowRun): WorkflowRun {
+    return this.mutateState((state) => {
+      state.workflows[workflow.workflowId] = workflow;
+      return workflow;
+    });
+  }
+
+  public getWorkflow(workflowId: string): WorkflowRun | undefined {
+    return this.readState().workflows[workflowId];
+  }
+
+  public listWorkflows(includeArchived = false): WorkflowRun[] {
+    const all = Object.values(this.readState().workflows);
+    const filtered = includeArchived ? all : all.filter((w) => w.status !== "archived");
+    return filtered.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  public mutateWorkflow<T>(workflowId: string, fn: (wf: WorkflowRun) => T): T {
+    return this.mutateState((state) => {
+      const wf = state.workflows[workflowId];
+      if (!wf) {
+        throw new Error(`Workflow "${workflowId}" not found.`);
+      }
+      const res = fn(wf);
+      wf.updatedAt = new Date().toISOString();
+      return res;
+    });
   }
 
   public writeRuntimeInfo(info: RuntimeEndpointInfo): void {

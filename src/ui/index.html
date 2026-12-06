@@ -60,6 +60,11 @@
           <span class="tab-ico" data-tab-icon="test"></span>
           <span data-tab-label="test">測試</span>
         </button>
+        <button type="button" class="tab" data-tab="workflows" role="tab">
+          <span class="tab-ico" data-tab-icon="workflows"></span>
+          <span data-tab-label="workflows">工作流</span>
+          <span class="badge badge-soft hidden" id="workflows-badge">0</span>
+        </button>
         <button type="button" class="tab" data-tab="agy" role="tab">
           <span class="tab-ico" data-tab-icon="agy"></span>
           <span data-tab-label="agy">AGY 對話</span>
@@ -170,6 +175,66 @@
         </section>
       </main>
 
+      <section class="panel-view hidden" id="workflows-view">
+        <div class="workflows-grid">
+          <div class="workflows-sidebar">
+            <div class="surface-card">
+              <div class="card-head">
+                <div class="card-title-group">
+                  <span class="card-title-ico ico-accent" id="ico-wf-create"></span>
+                  <span class="card-title" id="wf-create-heading">建立新工作流</span>
+                </div>
+              </div>
+              <div class="card-stack wf-form">
+                <input
+                  type="text"
+                  id="wf-create-title"
+                  class="input"
+                  placeholder="工作流標題…"
+                />
+                <select id="wf-create-template" class="select">
+                  <option value="feature_dev">功能開發 (規劃→開發→審查/測試→收尾)</option>
+                  <option value="bugfix">缺陷修復 (重現→修復→驗證)</option>
+                  <option value="parallel_review">並行審查 (正確性/安全/測試→彙整)</option>
+                  <option value="custom">自訂單一任務</option>
+                </select>
+                <input
+                  type="text"
+                  id="wf-create-cwd"
+                  class="input"
+                  placeholder="工作目錄路徑（選填）"
+                />
+                <textarea
+                  id="wf-create-goal"
+                  class="textarea wf-goal-input"
+                  rows="2"
+                  placeholder="整體目標與驗收條件…"
+                ></textarea>
+                <button type="button" class="btn btn-primary" id="btn-wf-create">
+                  <span class="btn-ico" id="ico-wf-plus"></span>
+                  <span id="label-wf-create">建立工作流</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="surface-card">
+              <div class="card-head">
+                <div class="card-title-group">
+                  <span class="card-title-ico ico-accent" id="ico-wf-list"></span>
+                  <span class="card-title" id="wf-list-heading">多 Agent 工作流清單</span>
+                </div>
+                <span class="count-pill" id="workflows-count">0</span>
+              </div>
+              <div id="workflows-list" class="card-stack"></div>
+            </div>
+          </div>
+
+          <div class="workflows-detail-col">
+            <div id="workflow-detail" class="surface-card wf-detail-card"></div>
+          </div>
+        </div>
+      </section>
+
       <section class="panel-view hidden" id="agy-view">
         <div class="surface-card">
           <div class="card-head">
@@ -197,27 +262,79 @@
       </section>
 
       <section class="panel-view hidden" id="inbox-view">
-        <div class="two-col-grid">
-          <div class="surface-card">
+        <div class="inbox-layout">
+          <div class="surface-card" id="peer-bus-card">
             <div class="card-head">
               <div class="card-title-group">
-                <span class="card-title-ico ico-warn" id="ico-pending-title"></span>
-                <span class="card-title" id="pending-heading">待處理審批與提問</span>
+                <span class="card-title-ico ico-accent" id="ico-peer-bus"></span>
+                <span class="card-title" id="peer-bus-heading">同儕通訊匯流排</span>
               </div>
-              <span class="count-pill" id="pending-count">0</span>
+              <span class="count-pill" id="peer-bus-count">0</span>
             </div>
-            <div id="pending-list" class="card-stack"></div>
+            <p class="card-hint" id="peer-bus-hint"></p>
+            <div class="peer-composer">
+              <div class="peer-composer-row">
+                <input
+                  type="text"
+                  id="peer-compose-to"
+                  class="input peer-to-input"
+                  list="peer-targets-list"
+                  placeholder="目標（agy:... / codex:... / dev / workflow:... / broadcast）"
+                />
+                <datalist id="peer-targets-list"></datalist>
+                <select id="peer-compose-kind" class="select peer-kind-select">
+                  <option value="message">message</option>
+                  <option value="task">task</option>
+                  <option value="progress">progress</option>
+                  <option value="sync">sync</option>
+                  <option value="blocker">blocker</option>
+                  <option value="reply">reply</option>
+                </select>
+                <input
+                  type="text"
+                  id="peer-compose-title"
+                  class="input peer-title-input"
+                  placeholder="主旨"
+                />
+              </div>
+              <div class="peer-composer-row">
+                <input
+                  type="text"
+                  id="peer-compose-msg"
+                  class="input peer-msg-input"
+                  placeholder="輸入同儕訊息、進度同步或任務內容…"
+                />
+                <button type="button" class="btn btn-primary" id="btn-peer-send">
+                  <span class="btn-ico" id="ico-peer-send"></span>
+                  <span id="label-peer-send">發送同儕訊息</span>
+                </button>
+              </div>
+            </div>
+            <div id="peer-messages-list" class="card-stack"></div>
           </div>
 
-          <div class="surface-card">
-            <div class="card-head">
-              <div class="card-title-group">
-                <span class="card-title-ico ico-accent" id="ico-messages-title"></span>
-                <span class="card-title" id="messages-heading">雙向通訊紀錄（Codex ↔ AGY）</span>
+          <div class="two-col-grid">
+            <div class="surface-card">
+              <div class="card-head">
+                <div class="card-title-group">
+                  <span class="card-title-ico ico-warn" id="ico-pending-title"></span>
+                  <span class="card-title" id="pending-heading">待處理審批與提問</span>
+                </div>
+                <span class="count-pill" id="pending-count">0</span>
               </div>
-              <span class="count-pill" id="messages-count">0</span>
+              <div id="pending-list" class="card-stack"></div>
             </div>
-            <div id="messages-list" class="card-stack"></div>
+
+            <div class="surface-card">
+              <div class="card-head">
+                <div class="card-title-group">
+                  <span class="card-title-ico ico-accent" id="ico-messages-title"></span>
+                  <span class="card-title" id="messages-heading">雙向通訊紀錄（Codex ↔ AGY）</span>
+                </div>
+                <span class="count-pill" id="messages-count">0</span>
+              </div>
+              <div id="messages-list" class="card-stack"></div>
+            </div>
           </div>
         </div>
       </section>
@@ -230,7 +347,7 @@
                 <span class="card-title-ico ico-accent" id="ico-hub-title"></span>
                 <span class="card-title" id="settings-hub-heading">多 Agent 工作流與介面偏好</span>
               </div>
-              <span class="pill pill-soft" id="settings-hub-badge">v0.2.0</span>
+              <span class="pill pill-soft" id="settings-hub-badge">v0.3.0</span>
             </div>
             <p class="card-hint" id="settings-hub-hint"></p>
             <div class="hub-grid" id="settings-hub-body"></div>

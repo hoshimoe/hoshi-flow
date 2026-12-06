@@ -14,12 +14,97 @@ export interface TriggerAgyConversationInput {
   promptText: string;
   tags?: string[];
   model?: string;
+  projectId?: string;
 }
 
 export interface TriggerAgyConversationResult {
   created: boolean;
   conversationId?: string;
   error?: string;
+  launchPayload?: Record<string, unknown>;
+}
+
+export function buildAgyLaunchPayload(
+  input: TriggerAgyConversationInput,
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    title: input.title,
+    model: input.model || "flash",
+    tags: input.tags && input.tags.length > 0 ? input.tags : ["hoshi-flow"],
+    prompt: [{ text: input.promptText }],
+  };
+  const projectId = input.projectId?.trim() || env.ANTIGRAVITY_PROJECT_ID?.trim();
+  if (projectId) {
+    body.projectId = projectId;
+  }
+  return body;
+}
+
+export async function getAgyConversationStatus(
+  conversationId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{
+  conversationId: string;
+  title?: string;
+  summary?: string;
+  runState?: string;
+  updateTime?: number;
+}> {
+  const lsAddress = env.ANTIGRAVITY_LS_ADDRESS?.trim();
+  const csrfToken = env.ANTIGRAVITY_CSRF_TOKEN?.trim();
+  if (lsAddress && csrfToken) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3000);
+      timer.unref();
+      try {
+        const resp = await fetch(
+          `http://${lsAddress}/product.v1.ConversationService/GetConversation`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Connect-Protocol-Version": "1",
+              "x-antigravity-csrf-token": csrfToken,
+            },
+            body: JSON.stringify({ conversationId }),
+            signal: controller.signal,
+          },
+        );
+        if (resp.ok) {
+          const conv = (await resp.json()) as {
+            id?: string;
+            annotations?: { title?: string };
+            state?: { summary?: string; runState?: string; updateTime?: string };
+          };
+          const ts = conv.state?.updateTime
+            ? Math.floor(Date.parse(conv.state.updateTime) / 1000)
+            : undefined;
+          return {
+            conversationId,
+            title: conv.annotations?.title || undefined,
+            summary: conv.state?.summary || undefined,
+            runState: conv.state?.runState || undefined,
+            updateTime: Number.isFinite(ts) ? ts : undefined,
+          };
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      // Fall back to local transcript mtime below.
+    }
+  }
+  const brainDir = resolveAgyBrainDir(env);
+  const transcriptPath = path.join(brainDir, conversationId, ".system_generated", "logs", "transcript.jsonl");
+  const quick = inspectTranscriptQuick(transcriptPath);
+  const firstLine = quick.firstUserText.split(/\r?\n/)[0]?.trim() || "";
+  return {
+    conversationId,
+    title: firstLine ? truncate(firstLine, 80) : undefined,
+    updateTime: quick.mtimeSec || undefined,
+  };
 }
 
 export function resolveAgyBrainDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -323,24 +408,15 @@ export async function triggerAgyConversation(
   input: TriggerAgyConversationInput,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<TriggerAgyConversationResult> {
+  const body = buildAgyLaunchPayload(input, env);
   const lsAddress = env.ANTIGRAVITY_LS_ADDRESS?.trim();
   const csrfToken = env.ANTIGRAVITY_CSRF_TOKEN?.trim();
   if (!lsAddress || !csrfToken) {
     return {
       created: false,
       error: "ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN is not available in this process.",
+      launchPayload: body,
     };
-  }
-
-  const body: Record<string, unknown> = {
-    title: input.title,
-    model: input.model || "flash",
-    tags: input.tags && input.tags.length > 0 ? input.tags : ["codex-bridge"],
-    prompt: [{ text: input.promptText }],
-  };
-  const projectId = env.ANTIGRAVITY_PROJECT_ID?.trim();
-  if (projectId) {
-    body.projectId = projectId;
   }
 
   try {

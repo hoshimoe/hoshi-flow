@@ -12,6 +12,7 @@ import type {
   ApprovalPolicy,
   ApprovalsReviewer,
   HandoffAction,
+  PeerMessageKind,
   ReasoningEffort,
   ReviewTargetInput,
   SandboxMode,
@@ -19,8 +20,11 @@ import type {
   SessionPlatform,
   SessionRole,
   UiLocale,
+  WorkflowStatus,
+  WorkflowTaskStatus,
+  WorkflowTemplate,
 } from "../shared/types.js";
-import { BridgeCore } from "./bridgeCore.js";
+import { BridgeCore, type WorkflowTaskInput } from "./bridgeCore.js";
 import { CodexReverseHttpServer } from "./codexReverseHttp.js";
 
 export const APP_RESOURCE_URI = "ui://hoshi-flow/app.html";
@@ -36,6 +40,38 @@ const APPROVAL_ENUM = z.enum(["on-request", "untrusted", "never"]);
 const REVIEWER_ENUM = z.enum(["auto_review", "user", "guardian_subagent"]);
 const EFFORT_ENUM = z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const DECISION_ENUM = z.enum(["accept", "acceptForSession", "decline", "cancel"]);
+const PEER_KIND_ENUM = z.enum([
+  "message",
+  "task",
+  "progress",
+  "sync",
+  "handoff",
+  "blocker",
+  "reply",
+]);
+const PRIORITY_ENUM = z.enum(["normal", "high"]);
+const WORKFLOW_TEMPLATE_ENUM = z.enum(["custom", "feature_dev", "bugfix", "parallel_review"]);
+const WORKFLOW_STATUS_ENUM = z.enum(["active", "paused", "completed", "archived"]);
+const WORKFLOW_TASK_STATUS_ENUM = z.enum([
+  "pending",
+  "in_progress",
+  "blocked",
+  "in_review",
+  "done",
+  "failed",
+]);
+const WORKFLOW_TASK_INPUT_SCHEMA = z.object({
+  task_id: z.string().min(1).optional(),
+  title: z.string().min(1),
+  description: z.string().optional(),
+  stage: z.string().optional(),
+  assignee: z.string().optional(),
+  assignee_platform: PLATFORM_ENUM.optional(),
+  role: ROLE_ENUM.optional(),
+  model: z.string().optional(),
+  effort: EFFORT_ENUM.optional(),
+  depends_on: z.array(z.string()).optional(),
+});
 
 const REVIEW_TARGET_SCHEMA = z.union([
   z.object({ type: z.literal("uncommittedChanges") }),
@@ -70,7 +106,7 @@ function loadAppHtml(explicitPath?: string): string {
   if (fs.existsSync(htmlPath)) {
     return fs.readFileSync(htmlPath, "utf8");
   }
-  return `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><title>Codex Bridge</title></head><body><p>Codex Bridge UI bundle not found at ${htmlPath}. Run <code>npm run build</code>.</p></body></html>`;
+  return `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><title>Hoshi Flow</title></head><body><p>Hoshi Flow UI bundle not found at ${htmlPath}. Run <code>hoshi build</code>.</p></body></html>`;
 }
 
 function formatSessionsSummaryText(data: Awaited<ReturnType<BridgeCore["listSessions"]>>): string {
@@ -143,12 +179,12 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
   const server = new McpServer(
     {
       name: "hoshi-flow",
-      version: "0.2.0",
+      version: "0.3.0",
     },
     {
       instructions: [
-        "Hoshi Flow 連接 Antigravity (Gemini) 與本機 Codex App Server，提供開發會話 (dev)、審查會話 (review) 與測試會話 (test) 的跨 Agent 工作流協作。",
-        "核心流程：以 list_sessions / list_agy_conversations 檢視會話與 ID；用 send_message 指定角色、會話 ID（支援完整 UUID 與前綴）、本次 model（支援 6astra/6.2astra/6.2sol 等簡寫）與 effort；用 handoff_session / get_session_context 依會話 ID 跨 AGY↔Codex 交接、續接或獨立審查；用 archive_session / unarchive_session 封存會話；用 configure_model_defaults 配置每模型與每角色的預設 effort。",
+        "Hoshi Flow 連接 Antigravity (AGY / Gemini) 與本機 Codex App Server，支援跨 Agent 與同來源對話（AGY↔AGY、Codex↔Codex、AGY↔Codex）即時通訊、進度同步與多階段工作流編排。",
+        "核心流程：用 send_peer_message / get_peer_messages 在任意 AGY 對話、Codex 會話或 workflow:<id> 之間傳訊與同步進度（AGY 端可透過生命週期 Hook 自動投遞）；用 create_workflow / get_workflow / dispatch_workflow_task / update_workflow_task 編排具相依性的多 Agent 工作流；用 list_sessions / list_agy_conversations / send_message / get_reply / handoff_session / archive_session / configure_model_defaults 管理 Codex 角色會話與模型預設 effort。",
       ].join("\n"),
     },
   );
@@ -353,8 +389,8 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
         role: args.role ?? "all",
       });
       const text = [
-        `Codex Bridge 面板已就緒（連線=${snapshot.bridgeStatus.connected ? "已連線" : "待命"}，反向 HTTP MCP=${snapshot.bridgeStatus.reverseHttpUrl ?? "未啟動"}）。`,
-        `Codex 會話：${snapshot.sessions.length} · AGY 對話：${snapshot.agyConversations.length} · 待處理請求：${snapshot.pendingRequests.length} · 收件匣：${snapshot.inbox.length} 則`,
+        `Hoshi Flow 面板已就緒（連線=${snapshot.bridgeStatus.connected ? "已連線" : "待命"}，反向 HTTP MCP=${snapshot.bridgeStatus.reverseHttpUrl ?? "未啟動"}）。`,
+        `Codex 會話：${snapshot.sessions.length} · AGY 對話：${snapshot.agyConversations.length} · 工作流：${snapshot.workflows.length} · 同儕訊息：${snapshot.peerMessages.length} · 待處理請求：${snapshot.pendingRequests.length}`,
         `角色內建預設：開發=${ROLE_PRESETS.dev.model}/${ROLE_PRESETS.dev.defaultEffort} / 審查=${ROLE_PRESETS.review.model}/${ROLE_PRESETS.review.defaultEffort} / 測試=${ROLE_PRESETS.test.model}/${ROLE_PRESETS.test.defaultEffort}`,
       ].join("\n");
       return {
@@ -674,7 +710,339 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
     },
   );
 
-  // 15. App-only Tool: app_get_dashboard_state
+  // 15. send_peer_message (AGY <-> AGY, Codex <-> Codex, AGY <-> Codex, workflow, broadcast)
+  server.registerTool(
+    "send_peer_message",
+    {
+      title: "跨對話／同來源傳訊與派發任務",
+      description:
+        "向任意同來源或跨平台會話傳送訊息、進度同步、阻塞回報、回覆或任務派發：支援 AGY↔AGY（agy:<id> / new:agy）、Codex↔Codex（codex:<id> / dev / review / test / new:codex）、工作流頻道（workflow:<wfId>）與全體廣播（broadcast）。對既有 AGY 對話投遞後，將由 Hoshi Flow 生命週期 Hook 自動注入對方對話。",
+      inputSchema: {
+        to: z
+          .string()
+          .min(1)
+          .describe(
+            "目標位址：agy:<id>、codex:<id>、至少 6 碼唯一前綴、dev/review/test、workflow:<wfId>、broadcast、new:agy 或 new:codex",
+          ),
+        title: z.string().min(1).describe("簡短主旨"),
+        message: z.string().min(1).describe("訊息、進度同步內容或具體任務說明"),
+        kind: PEER_KIND_ENUM.optional().describe(
+          "訊息類型：message / task / progress / sync / handoff / blocker / reply（預設 message）",
+        ),
+        priority: PRIORITY_ENUM.optional().describe("優先級：normal / high（task 與 blocker 預設 high）"),
+        from_session: z
+          .string()
+          .optional()
+          .describe("發送方會話 ID（例如 agy:<id> 或 codex:<id>，方便對方直接回覆）"),
+        from_label: z.string().optional().describe("選填發送方顯示名稱"),
+        workflow_id: z.string().optional().describe("關聯的工作流 ID（例如 wf_xxxxxxxx）"),
+        task_id: z.string().optional().describe("關聯的工作流任務 ID"),
+        files: z.array(z.string()).optional().describe("相關檔案路徑清單"),
+        artifacts: z.array(z.string()).optional().describe("相關產物路徑清單"),
+        reply_to_id: z.string().optional().describe("回覆哪一則同儕訊息 ID"),
+        requires_reply: z.boolean().optional().describe("是否期待對方回覆"),
+        deliver_live: z
+          .boolean()
+          .optional()
+          .describe("目標為 Codex 時是否立即啟動／引導回合（預設 true）；false 僅入佇列"),
+        cwd: z.string().optional().describe("目標為 Codex 時的工作目錄覆寫"),
+        model: z.string().optional().describe("目標為 Codex/new:agy 時的模型覆寫（支援 6astra 等簡寫）"),
+        effort: EFFORT_ENUM.optional().describe("目標為 Codex 時的推理強度覆寫"),
+        sandbox: SANDBOX_ENUM.optional().describe("目標為 Codex 時的沙盒覆寫"),
+        wait_seconds: z.number().min(0).max(300).optional().describe("目標為 Codex 時選擇性等待回覆秒數"),
+      },
+    },
+    async (args) => {
+      const result = await core.sendPeerMessage({
+        fromSession: args.from_session,
+        fromLabel: args.from_label,
+        to: args.to,
+        title: args.title,
+        message: args.message,
+        kind: args.kind as PeerMessageKind | undefined,
+        priority: args.priority,
+        workflowId: args.workflow_id,
+        taskId: args.task_id,
+        files: args.files,
+        artifacts: args.artifacts,
+        replyToId: args.reply_to_id,
+        requiresReply: args.requires_reply,
+        deliverLive: args.deliver_live,
+        cwd: args.cwd,
+        model: args.model,
+        effort: args.effort as ReasoningEffort | undefined,
+        sandbox: args.sandbox as SandboxMode | undefined,
+        waitSeconds: args.wait_seconds,
+      });
+      const lines = [
+        `已發送同儕訊息 #${result.message.seq} [${result.message.kind}/${result.message.priority}]：${result.message.from} → ${result.targetPeer}`,
+        `投遞狀態：${result.delivery}${result.deliveryHint ? `\n提示：${result.deliveryHint}` : ""}`,
+      ];
+      return {
+        content: [{ type: "text", text: lines.join("\n") }],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 16. get_peer_messages
+  server.registerTool(
+    "get_peer_messages",
+    {
+      title: "讀取／等待同儕訊息與進度同步",
+      description:
+        "讀取或長輪詢（wait_seconds）指定 AGY 對話、Codex 會話或工作流的同儕訊息與進度同步；支援 unread_only、since_seq 與 ack_up_to_seq 標記已讀。",
+      inputSchema: {
+        session_ref: z
+          .string()
+          .optional()
+          .describe("要查詢的會話位址（如 agy:<id>、codex:<id>、dev/review/test、workflow:<id> 或 all）"),
+        workflow_id: z.string().optional().describe("只篩選指定工作流的訊息"),
+        unread_only: z.boolean().optional().describe("只回傳未讀訊息"),
+        since_seq: z.number().int().min(0).optional().describe("只回傳序號大於此值的訊息"),
+        ack_up_to_seq: z.number().int().min(0).optional().describe("將序號 <= 此值的訊息標記為已讀"),
+        wait_seconds: z
+          .number()
+          .min(0)
+          .max(120)
+          .optional()
+          .describe("無符合訊息時最長等待秒數（0..120，預設 0 立即返回）"),
+        limit: z.number().int().min(1).max(200).optional().describe("回傳上限（預設 30）"),
+      },
+    },
+    async (args) => {
+      const result = await core.getPeerMessages({
+        sessionRef: args.session_ref,
+        workflowId: args.workflow_id,
+        unreadOnly: args.unread_only,
+        sinceSeq: args.since_seq,
+        ackUpToSeq: args.ack_up_to_seq,
+        waitSeconds: args.wait_seconds,
+        limit: args.limit,
+      });
+      const lines = [
+        `同儕收件匣 (${result.targetPeer})：取得 ${result.messages.length} 則 · 未讀 ${result.unreadCount} · lastSeq=${result.lastSeq}${result.ackedCount > 0 ? ` · 本次已確認 ${result.ackedCount} 則` : ""}`,
+        ...result.messages.slice(-15).map(
+          (m) =>
+            `- #${m.seq} [${m.kind}${m.priority === "high" ? "/HIGH" : ""}] ${m.from} → ${m.to} | ${m.title}: ${m.message.slice(0, 180)}`,
+        ),
+      ];
+      return {
+        content: [{ type: "text", text: lines.join("\n") }],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 17. create_workflow
+  server.registerTool(
+    "create_workflow",
+    {
+      title: "建立多 Agent 協作工作流",
+      description:
+        "建立具任務階段、負責人與相依關係（depends_on）的有狀態工作流；支援內建範本 feature_dev（規劃→開發→審查/測試→收尾）、bugfix、parallel_review 與 custom 自訂任務。",
+      inputSchema: {
+        title: z.string().min(1).describe("工作流標題"),
+        goal: z.string().min(1).describe("整體目標與驗收標準"),
+        template: WORKFLOW_TEMPLATE_ENUM.optional().describe(
+          "內建範本：feature_dev / bugfix / parallel_review / custom（預設 custom）",
+        ),
+        cwd: z.string().optional().describe("工作流主要工作目錄"),
+        owner: z.string().optional().describe("主控會話 ID（例如 agy:<id>）"),
+        participants: z.array(z.string()).optional().describe("參與會話清單（如 agy:<id>、codex:<id>）"),
+        tasks: z.array(WORKFLOW_TASK_INPUT_SCHEMA).optional().describe("自訂任務清單（提供時覆蓋範本預設任務）"),
+      },
+    },
+    async (args) => {
+      const mappedTasks: WorkflowTaskInput[] | undefined = args.tasks?.map((t) => ({
+        taskId: t.task_id,
+        title: t.title,
+        description: t.description,
+        stage: t.stage,
+        assignee: t.assignee,
+        assigneePlatform: t.assignee_platform as SessionPlatform | undefined,
+        role: t.role as SessionRole | undefined,
+        model: t.model,
+        effort: t.effort as ReasoningEffort | undefined,
+        dependsOn: t.depends_on,
+      }));
+      const result = await core.createWorkflow({
+        title: args.title,
+        goal: args.goal,
+        template: args.template as WorkflowTemplate | undefined,
+        cwd: args.cwd,
+        owner: args.owner,
+        participants: args.participants,
+        tasks: mappedTasks,
+      });
+      const lines = [
+        `已建立工作流 ${result.workflow.workflowId}：${result.workflow.title}`,
+        `目標：${result.workflow.goal}`,
+        `可立即派發任務：${result.readyTaskIds.join(", ") || "(無)"}`,
+        ...result.workflow.tasks.map(
+          (t) =>
+            `- [${t.taskId}] ${t.title} (${t.status}${t.role ? ` · ${t.role}` : ""}${t.assignee ? ` · ${t.assignee}` : ""}${t.dependsOn?.length ? ` · 依賴 ${t.dependsOn.join(",")}` : ""})`,
+        ),
+      ];
+      return {
+        content: [{ type: "text", text: lines.join("\n") }],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 18. get_workflow
+  server.registerTool(
+    "get_workflow",
+    {
+      title: "檢視工作流進度與任務狀態",
+      description:
+        "省略 workflow_id 時列出所有進行中工作流；指定 workflow_id 時回傳詳細任務進度、可派發任務（readyTaskIds）、阻塞項目與近期同儕同步訊息。",
+      inputSchema: {
+        workflow_id: z.string().optional().describe("工作流 ID 或前綴（省略則列出全部）"),
+        include_archived: z.boolean().optional().describe("是否包含已封存工作流（預設 false）"),
+      },
+    },
+    async (args) => {
+      const result = core.getWorkflow({
+        workflowId: args.workflow_id,
+        includeArchived: args.include_archived,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        structuredContent: result,
+      };
+    },
+  );
+
+  // 19. update_workflow_task
+  server.registerTool(
+    "update_workflow_task",
+    {
+      title: "更新工作流任務進度與自動同步",
+      description:
+        "更新工作流任務的狀態、進度百分比、摘要、變更檔案或負責人（或新增任務 / 變更工作流狀態）；更新後會自動向工作流頻道廣播、通知 owner 並通知新解除相依阻塞的下游任務負責人。",
+      inputSchema: {
+        workflow_id: z.string().min(1).describe("工作流 ID"),
+        task_id: z.string().min(1).describe("任務 ID（若僅更新 workflow_status 可傳任意非空值如 _workflow）"),
+        status: WORKFLOW_TASK_STATUS_ENUM.optional().describe(
+          "任務狀態：pending / in_progress / blocked / in_review / done / failed",
+        ),
+        workflow_status: WORKFLOW_STATUS_ENUM.optional().describe(
+          "選擇性更新整個工作流狀態：active / paused / completed / archived",
+        ),
+        progress_pct: z.number().min(0).max(100).optional().describe("任務進度 0..100"),
+        progress_note: z.string().optional().describe("進度備註"),
+        result_summary: z.string().optional().describe("完成摘要或審查結論"),
+        files: z.array(z.string()).optional().describe("變更檔案路徑清單"),
+        artifacts: z.array(z.string()).optional().describe("產物路徑清單"),
+        assignee: z.string().optional().describe("更新任務負責人（agy:<id>、codex:<id> 或角色）"),
+        role: ROLE_ENUM.optional(),
+        model: z.string().optional(),
+        effort: EFFORT_ENUM.optional(),
+        updated_by: z.string().optional().describe("更新者會話 ID"),
+        add_task: WORKFLOW_TASK_INPUT_SCHEMA.optional().describe("選擇性於工作流新增一個任務"),
+      },
+    },
+    async (args) => {
+      const addTask: WorkflowTaskInput | undefined = args.add_task
+        ? {
+            taskId: args.add_task.task_id,
+            title: args.add_task.title,
+            description: args.add_task.description,
+            stage: args.add_task.stage,
+            assignee: args.add_task.assignee,
+            assigneePlatform: args.add_task.assignee_platform as SessionPlatform | undefined,
+            role: args.add_task.role as SessionRole | undefined,
+            model: args.add_task.model,
+            effort: args.add_task.effort as ReasoningEffort | undefined,
+            dependsOn: args.add_task.depends_on,
+          }
+        : undefined;
+      const result = await core.updateWorkflowTask({
+        workflowId: args.workflow_id,
+        taskId: args.task_id === "_workflow" ? "" : args.task_id,
+        status: args.status as WorkflowTaskStatus | undefined,
+        workflowStatus: args.workflow_status as WorkflowStatus | undefined,
+        progressPct: args.progress_pct,
+        progressNote: args.progress_note,
+        resultSummary: args.result_summary,
+        files: args.files,
+        artifacts: args.artifacts,
+        assignee: args.assignee,
+        role: args.role as SessionRole | undefined,
+        model: args.model,
+        effort: args.effort as ReasoningEffort | undefined,
+        updatedBy: args.updated_by,
+        addTask,
+      });
+      const lines = [
+        `工作流 ${result.workflow.workflowId} (${result.workflow.status}) · 總進度 ${result.progressPct}%`,
+        result.task
+          ? `任務 [${result.task.taskId}] ${result.task.title} -> ${result.task.status} (${result.task.progressPct ?? 0}%)`
+          : "已更新工作流狀態",
+        result.newlyUnblockedTaskIds.length > 0
+          ? `新解鎖下游任務：${result.newlyUnblockedTaskIds.join(", ")}`
+          : "",
+        `已發出同步通知：${result.notifications.length} 則`,
+      ]
+        .filter(Boolean)
+        .join("\n");
+      return {
+        content: [{ type: "text", text: lines }],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 20. dispatch_workflow_task
+  server.registerTool(
+    "dispatch_workflow_task",
+    {
+      title: "派發工作流任務給目標 Agent",
+      description:
+        "驗證任務相依性（depends_on 皆為 done，或 force=true）後，自動組裝工作流目標、上游已完成任務摘要與檔案清單，派發給指定的 Codex 會話／角色或 AGY 對話，並將任務標記為 in_progress。",
+      inputSchema: {
+        workflow_id: z.string().min(1).describe("工作流 ID"),
+        task_id: z.string().min(1).describe("要派發的任務 ID"),
+        target: z
+          .string()
+          .optional()
+          .describe("覆寫目標位址（如 agy:<id>、codex:<id>、dev/review/test、new:codex、new:agy）"),
+        instructions: z.string().optional().describe("附加派發說明"),
+        model: z.string().optional().describe("本次模型覆寫（支援 6astra 等簡寫）"),
+        effort: EFFORT_ENUM.optional().describe("本次推理強度覆寫"),
+        sandbox: SANDBOX_ENUM.optional().describe("本次沙盒覆寫"),
+        force: z.boolean().optional().describe("是否忽略未完成相依性強制派發（預設 false）"),
+        dispatched_by: z.string().optional().describe("派發者會話 ID"),
+        wait_seconds: z.number().min(0).max(300).optional().describe("目標為 Codex 時選擇性等待秒數"),
+      },
+    },
+    async (args) => {
+      const result = await core.dispatchWorkflowTask({
+        workflowId: args.workflow_id,
+        taskId: args.task_id,
+        target: args.target,
+        instructions: args.instructions,
+        model: args.model,
+        effort: args.effort as ReasoningEffort | undefined,
+        sandbox: args.sandbox as SandboxMode | undefined,
+        force: args.force,
+        dispatchedBy: args.dispatched_by,
+        waitSeconds: args.wait_seconds,
+      });
+      const text = [
+        `已派發工作流任務 [${result.workflow.workflowId}/${result.task.taskId}] ${result.task.title}`,
+        `目標：${result.dispatchResult.targetPeer} · 投遞=${result.dispatchResult.delivery}`,
+      ].join("\n");
+      return {
+        content: [{ type: "text", text }],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  // 21. App-only Tool: app_get_dashboard_state
   server.registerTool(
     "app_get_dashboard_state",
     {

@@ -190,6 +190,120 @@ export const BRIDGE_DYNAMIC_TOOLS: DynamicToolFunctionSpec[] = [
       required: ["session_id"],
     },
   },
+  {
+    type: "function",
+    name: "send_peer_message",
+    description:
+      "Send a message, progress sync, task, blocker, or reply to ANY peer conversation/session: same-origin Codex (codex:<id>, dev/review/test, new:codex), Antigravity (agy:<id>, new:agy), workflow broadcast (workflow:<wfId>), or broadcast.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        to: { type: "string", description: "Target peer (agy:<id>, codex:<id>, 6+ char prefix, dev/review/test, workflow:<wfId>, broadcast, new:codex, new:agy)." },
+        title: { type: "string", description: "Short summary title." },
+        message: { type: "string", description: "Message, progress report, or task instructions." },
+        kind: { type: "string", enum: ["message", "task", "progress", "sync", "handoff", "blocker", "reply"] },
+        priority: { type: "string", enum: ["normal", "high"] },
+        from_session: { type: "string", description: "Optional sender peer ID (auto-filled for current Codex thread)." },
+        workflow_id: { type: "string" },
+        task_id: { type: "string" },
+        files: { type: "array", items: { type: "string" } },
+        reply_to_id: { type: "string" },
+        requires_reply: { type: "boolean" },
+        deliver_live: { type: "boolean", description: "For Codex targets, immediately dispatch/steer turn (default true)." },
+        model: { type: "string" },
+        effort: { type: "string", enum: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] },
+      },
+      required: ["to", "title", "message"],
+    },
+  },
+  {
+    type: "function",
+    name: "get_peer_messages",
+    description:
+      "Read or long-poll peer messages and workflow progress updates addressed to a session (defaults to current Codex thread) or workflow.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session_ref: { type: "string" },
+        workflow_id: { type: "string" },
+        unread_only: { type: "boolean" },
+        since_seq: { type: "number" },
+        ack_up_to_seq: { type: "number" },
+        wait_seconds: { type: "number" },
+        limit: { type: "number" },
+      },
+    },
+  },
+  {
+    type: "function",
+    name: "create_workflow",
+    description: "Create a structured multi-agent workflow with tasks, stages, and dependencies.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string" },
+        goal: { type: "string" },
+        template: { type: "string", enum: ["custom", "feature_dev", "bugfix", "parallel_review"] },
+        cwd: { type: "string" },
+        owner: { type: "string" },
+        participants: { type: "array", items: { type: "string" } },
+        tasks: { type: "array", items: { type: "object" } },
+      },
+      required: ["title", "goal"],
+    },
+  },
+  {
+    type: "function",
+    name: "get_workflow",
+    description: "List active workflows (when workflow_id omitted) or inspect a workflow with task readiness and recent sync messages.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workflow_id: { type: "string" },
+        include_archived: { type: "boolean" },
+      },
+    },
+  },
+  {
+    type: "function",
+    name: "update_workflow_task",
+    description:
+      "Update a workflow task's status, progress, files, or result summary (automatically notifies owner and newly unblocked downstream tasks).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workflow_id: { type: "string" },
+        task_id: { type: "string" },
+        status: { type: "string", enum: ["pending", "in_progress", "blocked", "in_review", "done", "failed"] },
+        progress_pct: { type: "number" },
+        progress_note: { type: "string" },
+        result_summary: { type: "string" },
+        files: { type: "array", items: { type: "string" } },
+        artifacts: { type: "array", items: { type: "string" } },
+        assignee: { type: "string" },
+      },
+      required: ["workflow_id", "task_id"],
+    },
+  },
+  {
+    type: "function",
+    name: "dispatch_workflow_task",
+    description:
+      "Dispatch a ready workflow task to its assigned Codex session/role or AGY conversation with upstream task summaries attached.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workflow_id: { type: "string" },
+        task_id: { type: "string" },
+        target: { type: "string" },
+        instructions: { type: "string" },
+        model: { type: "string" },
+        effort: { type: "string", enum: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] },
+        force: { type: "boolean" },
+      },
+      required: ["workflow_id", "task_id"],
+    },
+  },
 ];
 
 export interface DynamicBridgeDelegate {
@@ -206,6 +320,12 @@ export interface DynamicBridgeDelegate {
     model?: string;
     effort?: ReasoningEffort;
   }): Promise<unknown>;
+  sendPeerMessage(opts: Record<string, unknown>): Promise<unknown>;
+  getPeerMessages(opts: Record<string, unknown>): Promise<unknown>;
+  createWorkflow(opts: Record<string, unknown>): Promise<unknown>;
+  getWorkflow(opts: Record<string, unknown>): Promise<unknown>;
+  updateWorkflowTask(opts: Record<string, unknown>): Promise<unknown>;
+  dispatchWorkflowTask(opts: Record<string, unknown>): Promise<unknown>;
 }
 
 interface LiveSessionState {
@@ -826,6 +946,107 @@ export class CodexSessionManager extends EventEmitter {
           });
           break;
         }
+        case "send_peer_message": {
+          if (!this.dynamicDelegate) throw new Error("Bridge peer delegate not initialized.");
+          result = await this.dynamicDelegate.sendPeerMessage({
+            fromSession:
+              typeof args.from_session === "string"
+                ? args.from_session
+                : threadId
+                  ? `codex:${threadId}`
+                  : undefined,
+            to: String(args.to ?? ""),
+            title: String(args.title ?? ""),
+            message: String(args.message ?? ""),
+            kind: typeof args.kind === "string" ? args.kind : "message",
+            priority: typeof args.priority === "string" ? args.priority : "normal",
+            workflowId: typeof args.workflow_id === "string" ? args.workflow_id : undefined,
+            taskId: typeof args.task_id === "string" ? args.task_id : undefined,
+            files: Array.isArray(args.files) ? args.files.map(String) : undefined,
+            replyToId: typeof args.reply_to_id === "string" ? args.reply_to_id : undefined,
+            requiresReply: typeof args.requires_reply === "boolean" ? args.requires_reply : undefined,
+            deliverLive: typeof args.deliver_live === "boolean" ? args.deliver_live : true,
+            model: typeof args.model === "string" ? args.model : undefined,
+            effort: args.effort as ReasoningEffort | undefined,
+          });
+          break;
+        }
+        case "get_peer_messages": {
+          if (!this.dynamicDelegate) throw new Error("Bridge peer delegate not initialized.");
+          result = await this.dynamicDelegate.getPeerMessages({
+            sessionRef:
+              typeof args.session_ref === "string"
+                ? args.session_ref
+                : threadId
+                  ? `codex:${threadId}`
+                  : "all",
+            workflowId: typeof args.workflow_id === "string" ? args.workflow_id : undefined,
+            unreadOnly: typeof args.unread_only === "boolean" ? args.unread_only : undefined,
+            sinceSeq: typeof args.since_seq === "number" ? args.since_seq : undefined,
+            ackUpToSeq: typeof args.ack_up_to_seq === "number" ? args.ack_up_to_seq : undefined,
+            waitSeconds: typeof args.wait_seconds === "number" ? args.wait_seconds : 0,
+            limit: typeof args.limit === "number" ? args.limit : 30,
+          });
+          break;
+        }
+        case "create_workflow": {
+          if (!this.dynamicDelegate) throw new Error("Bridge workflow delegate not initialized.");
+          result = await this.dynamicDelegate.createWorkflow({
+            title: String(args.title ?? ""),
+            goal: String(args.goal ?? ""),
+            template: typeof args.template === "string" ? args.template : undefined,
+            cwd: typeof args.cwd === "string" ? args.cwd : undefined,
+            owner:
+              typeof args.owner === "string"
+                ? args.owner
+                : threadId
+                  ? `codex:${threadId}`
+                  : undefined,
+            participants: Array.isArray(args.participants)
+              ? args.participants.map(String)
+              : undefined,
+            tasks: Array.isArray(args.tasks) ? args.tasks : undefined,
+          });
+          break;
+        }
+        case "get_workflow": {
+          if (!this.dynamicDelegate) throw new Error("Bridge workflow delegate not initialized.");
+          result = await this.dynamicDelegate.getWorkflow({
+            workflowId: typeof args.workflow_id === "string" ? args.workflow_id : undefined,
+            includeArchived: typeof args.include_archived === "boolean" ? args.include_archived : false,
+          });
+          break;
+        }
+        case "update_workflow_task": {
+          if (!this.dynamicDelegate) throw new Error("Bridge workflow delegate not initialized.");
+          result = await this.dynamicDelegate.updateWorkflowTask({
+            workflowId: String(args.workflow_id ?? ""),
+            taskId: String(args.task_id ?? ""),
+            status: typeof args.status === "string" ? args.status : undefined,
+            progressPct: typeof args.progress_pct === "number" ? args.progress_pct : undefined,
+            progressNote: typeof args.progress_note === "string" ? args.progress_note : undefined,
+            resultSummary: typeof args.result_summary === "string" ? args.result_summary : undefined,
+            files: Array.isArray(args.files) ? args.files.map(String) : undefined,
+            artifacts: Array.isArray(args.artifacts) ? args.artifacts.map(String) : undefined,
+            assignee: typeof args.assignee === "string" ? args.assignee : undefined,
+            updatedBy: threadId ? `codex:${threadId}` : undefined,
+          });
+          break;
+        }
+        case "dispatch_workflow_task": {
+          if (!this.dynamicDelegate) throw new Error("Bridge workflow delegate not initialized.");
+          result = await this.dynamicDelegate.dispatchWorkflowTask({
+            workflowId: String(args.workflow_id ?? ""),
+            taskId: String(args.task_id ?? ""),
+            target: typeof args.target === "string" ? args.target : undefined,
+            instructions: typeof args.instructions === "string" ? args.instructions : undefined,
+            model: typeof args.model === "string" ? args.model : undefined,
+            effort: args.effort as ReasoningEffort | undefined,
+            force: typeof args.force === "boolean" ? args.force : false,
+            dispatchedBy: threadId ? `codex:${threadId}` : undefined,
+          });
+          break;
+        }
         default:
           return {
             contentItems: [{ type: "inputText", text: JSON.stringify({ error: `Unknown dynamic tool: ${toolName}` }) }],
@@ -897,7 +1118,7 @@ export class CodexSessionManager extends EventEmitter {
         ]
           .filter(Boolean)
           .join("\n"),
-        tags: ["codex-bridge", resolvedRole ?? "general"],
+        tags: ["hoshi-flow", resolvedRole ?? "general"],
       });
     }
 
@@ -1584,7 +1805,7 @@ export class CodexSessionManager extends EventEmitter {
         const resolved = await this.resolveCodexThreadRef(opts.sessionId);
         targetId = resolved.threadId;
         targetWasArchived = resolved.archived;
-      } else if (effectiveRole) {
+      } else if (effectiveRole && !opts.ephemeral) {
         targetId = this.store.getRoleBinding(effectiveRole);
       }
     }

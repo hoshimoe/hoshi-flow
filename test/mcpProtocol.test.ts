@@ -79,9 +79,15 @@ describe("MCP Protocol & Reverse Streamable HTTP / Stdio", () => {
       expect(byName.has("handoff_session")).toBe(true);
       expect(byName.has("configure_model_defaults")).toBe(true);
       expect(byName.has("respond_codex_request")).toBe(true);
+      expect(byName.has("send_peer_message")).toBe(true);
+      expect(byName.has("get_peer_messages")).toBe(true);
+      expect(byName.has("create_workflow")).toBe(true);
+      expect(byName.has("get_workflow")).toBe(true);
+      expect(byName.has("update_workflow_task")).toBe(true);
+      expect(byName.has("dispatch_workflow_task")).toBe(true);
       expect(byName.has("app_get_dashboard_state")).toBe(true);
       expect(byName.has("app_set_ui_preferences")).toBe(true);
-      expect(byName.size).toBe(17);
+      expect(byName.size).toBe(23);
 
       // Verify MCP App _meta fields are serialized intact on tools/list
       const listSessionsMeta = byName.get("list_sessions")?._meta as Record<string, unknown>;
@@ -165,6 +171,12 @@ describe("MCP Protocol & Reverse Streamable HTTP / Stdio", () => {
             "handoff_session",
             "archive_session",
             "unarchive_session",
+            "send_peer_message",
+            "get_peer_messages",
+            "create_workflow",
+            "get_workflow",
+            "update_workflow_task",
+            "dispatch_workflow_task",
           ]),
         );
 
@@ -213,8 +225,25 @@ describe("MCP Protocol & Reverse Streamable HTTP / Stdio", () => {
             "handoff_session",
             "archive_session",
             "unarchive_session",
+            "send_peer_message",
+            "get_peer_messages",
+            "create_workflow",
+            "get_workflow",
+            "update_workflow_task",
+            "dispatch_workflow_task",
           ]),
         );
+
+        const livePeer = await stdioClient.callTool({
+          name: "send_peer_message",
+          arguments: {
+            from_session: "codex:12345678",
+            to: "agy:87654321-1234-4123-8123-1234567890ab",
+            title: "Peer Forward Test",
+            message: "Testing reverse stdio peer forwarding",
+          },
+        });
+        expect((livePeer.structuredContent as Record<string, unknown>)?.mode).toBe("live_http");
 
         const liveForward = await stdioClient.callTool({
           name: "notify_orchestrator",

@@ -9,12 +9,17 @@ import type {
   BridgeSessionMeta,
   CodexModelSummary,
   DashboardSnapshot,
+  PeerMessage,
   PendingRequest,
   ReasoningEffort,
   SandboxMode,
   SessionRole,
   SessionTranscriptTurn,
   UiLocale,
+  WorkflowRun,
+  WorkflowStatus,
+  WorkflowTask,
+  WorkflowTaskStatus,
 } from "../shared/types.js";
 import {
   detectInitialLocale,
@@ -25,7 +30,7 @@ import {
 } from "./i18n.js";
 import { icon, type IconName } from "./icons.js";
 
-type ActiveTab = "all" | SessionRole | "agy" | "inbox" | "settings";
+type ActiveTab = "all" | SessionRole | "workflows" | "agy" | "inbox" | "settings";
 
 interface TranscriptState {
   sessionId: string;
@@ -60,6 +65,7 @@ const TAB_ICONS: Record<ActiveTab, IconName> = {
   dev: "code",
   review: "shieldCheck",
   test: "flask",
+  workflows: "gitBranch",
   agy: "sparkles",
   inbox: "inbox",
   settings: "sliders",
@@ -67,7 +73,7 @@ const TAB_ICONS: Record<ActiveTab, IconName> = {
 
 const FALLBACK_EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh"];
 
-const app = new App({ name: "hoshi-flow-ui", version: "0.2.0" }, {});
+const app = new App({ name: "hoshi-flow-ui", version: "0.3.0" }, {});
 
 let currentLocale: UiLocale = detectInitialLocale();
 let localeUserOverride = false;
@@ -76,6 +82,8 @@ let hostLocaleHint: string | undefined;
 let dashboard: DashboardSnapshot | null = null;
 let activeTab: ActiveTab = "all";
 let selectedSessionId: string | null = null;
+let selectedWorkflowId: string | null = null;
+let openAgyPeerComposeId: string | null = null;
 let transcript: TranscriptState | null = null;
 let includeArchived = false;
 let autoPoll = true;
@@ -248,6 +256,7 @@ function renderStaticChrome(): void {
     dev: "tabDev",
     review: "tabReview",
     test: "tabTest",
+    workflows: "tabWorkflows",
     agy: "tabAgy",
     inbox: "tabInbox",
     settings: "tabSettings",
@@ -302,6 +311,36 @@ function renderStaticChrome(): void {
   ($("agy-search") as HTMLInputElement).placeholder = tr("agySearchPlaceholder");
   $("btn-clear-agy-search").innerHTML = icon("x", 12);
   $("agy-hint").textContent = tr("agyHint");
+
+  $("ico-wf-create").innerHTML = icon("plus", 15);
+  $("wf-create-heading").textContent = tr("wfCreateTitle");
+  ($("wf-create-title") as HTMLInputElement).placeholder = tr("wfTitlePlaceholder");
+  ($("wf-create-cwd") as HTMLInputElement).placeholder = tr("wfCwdPlaceholder");
+  ($("wf-create-goal") as HTMLTextAreaElement).placeholder = tr("wfGoalPlaceholder");
+  $("ico-wf-plus").innerHTML = icon("plus", 13);
+  $("label-wf-create").textContent = tr("wfCreateBtn");
+  const wfTplEl = $("wf-create-template") as HTMLSelectElement;
+  const tplLabels: Array<[string, I18nKey]> = [
+    ["feature_dev", "wfTplFeature"],
+    ["bugfix", "wfTplBugfix"],
+    ["parallel_review", "wfTplReview"],
+    ["custom", "wfTplCustom"],
+  ];
+  for (const [val, key] of tplLabels) {
+    const opt = wfTplEl.querySelector<HTMLOptionElement>(`option[value="${val}"]`);
+    if (opt) opt.textContent = tr(key);
+  }
+  $("ico-wf-list").innerHTML = icon("gitBranch", 15);
+  $("wf-list-heading").textContent = tr("wfListTitle");
+
+  $("ico-peer-bus").innerHTML = icon("radio", 15);
+  $("peer-bus-heading").textContent = tr("peerBusTitle");
+  $("peer-bus-hint").textContent = tr("peerBusHint");
+  ($("peer-compose-to") as HTMLInputElement).placeholder = tr("peerToPlaceholder");
+  ($("peer-compose-title") as HTMLInputElement).placeholder = tr("peerTitlePlaceholder");
+  ($("peer-compose-msg") as HTMLInputElement).placeholder = tr("peerMsgPlaceholder");
+  $("ico-peer-send").innerHTML = icon("send", 13);
+  $("label-peer-send").textContent = tr("peerSendBtn");
 
   $("ico-pending-title").innerHTML = icon("alertTriangle", 15);
   $("pending-heading").textContent = tr("inboxPendingTitle");
@@ -517,12 +556,21 @@ function renderTopbar(): void {
   meta.textContent = metaParts.join(" · ");
   meta.title = meta.textContent;
 
+  const unreadPeerCount = (dashboard.peerMessages ?? []).filter(
+    (m) => m.deliveryStatus !== "read",
+  ).length;
   const unreadCount =
     dashboard.pendingRequests.length +
-    dashboard.inbox.filter((m) => !m.read && m.direction === "codex_to_agy").length;
+    dashboard.inbox.filter((m) => !m.read && m.direction === "codex_to_agy").length +
+    unreadPeerCount;
   const badge = $("inbox-badge");
   badge.textContent = String(unreadCount);
   badge.classList.toggle("hidden", unreadCount === 0);
+
+  const activeWfCount = (dashboard.workflows ?? []).filter((w) => w.status === "active").length;
+  const wfBadge = $("workflows-badge");
+  wfBadge.textContent = String(activeWfCount);
+  wfBadge.classList.toggle("hidden", activeWfCount === 0);
 
   const agyCount = dashboard.agyConversations?.length ?? 0;
   const agyBadge = $("agy-badge");
@@ -948,10 +996,329 @@ function renderDetail(): void {
   });
 }
 
-function renderAgyConversations(): void {
+function wfTaskStatusLabel(status: WorkflowTaskStatus): string {
+  switch (status) {
+    case "in_progress":
+      return tr("wfStatusInProgress");
+    case "blocked":
+      return tr("wfStatusBlocked");
+    case "in_review":
+      return tr("wfStatusInReview");
+    case "done":
+      return tr("wfStatusDone");
+    case "failed":
+      return tr("wfStatusFailed");
+    default:
+      return tr("wfStatusPending");
+  }
+}
+
+function wfRunStatusLabel(status: WorkflowStatus): string {
+  switch (status) {
+    case "completed":
+      return tr("wfRunCompleted");
+    case "paused":
+      return tr("wfRunPaused");
+    case "archived":
+      return tr("wfRunArchived");
+    default:
+      return tr("wfRunActive");
+  }
+}
+
+function computeUiWorkflowStats(wf: WorkflowRun): {
+  progressPct: number;
+  doneCount: number;
+  readyIds: Set<string>;
+} {
+  const byId = new Map<string, WorkflowTask>(wf.tasks.map((task) => [task.taskId, task]));
+  const readyIds = new Set<string>();
+  let doneCount = 0;
+  let total = 0;
+  for (const task of wf.tasks) {
+    if (task.status === "done") {
+      doneCount += 1;
+      total += 100;
+    } else if (task.status === "in_progress" || task.status === "in_review") {
+      total += Math.max(task.status === "in_review" ? 80 : 15, task.progressPct ?? 25);
+    } else if (task.status === "pending") {
+      const depsOk = (task.dependsOn ?? []).every((depId) => byId.get(depId)?.status === "done");
+      if (depsOk) readyIds.add(task.taskId);
+    }
+  }
+  const progressPct = wf.tasks.length > 0 ? Math.round(total / wf.tasks.length) : 0;
+  return { progressPct, doneCount, readyIds };
+}
+
+function renderWorkflows(isSilentPoll = false): void {
+  const listEl = $("workflows-list");
+  const detailEl = $("workflow-detail");
+  const countEl = $("workflows-count");
+  const workflows = dashboard?.workflows ?? [];
+  countEl.textContent = String(workflows.length);
+
+  if (workflows.length === 0) {
+    selectedWorkflowId = null;
+    listEl.innerHTML = `<div class="empty-state">${escapeHtml(tr("wfEmpty"))}</div>`;
+    detailEl.innerHTML = `<div class="empty-state">${escapeHtml(tr("wfSelectHint"))}</div>`;
+    return;
+  }
+
+  if (!selectedWorkflowId || !workflows.some((w) => w.workflowId === selectedWorkflowId)) {
+    selectedWorkflowId = workflows[0].workflowId;
+  }
+
+  listEl.innerHTML = workflows
+    .map((wf) => {
+      const stats = computeUiWorkflowStats(wf);
+      const selected = wf.workflowId === selectedWorkflowId;
+      const pillClass = wf.status === "completed" ? "done" : wf.status === "active" ? "running" : "";
+      return `
+        <button type="button" class="item-card wf-list-item ${selected ? "selected" : ""}" data-wf-id="${escapeHtml(wf.workflowId)}">
+          <div class="session-card-head">
+            <span class="session-title">${escapeHtml(wf.title)}</span>
+            <span class="pill ${pillClass}">${escapeHtml(wfRunStatusLabel(wf.status))}</span>
+          </div>
+          <div class="session-meta">
+            <span class="code-chip">${escapeHtml(wf.workflowId)}</span>
+            <span>${stats.doneCount}/${wf.tasks.length}</span>
+            <span>${escapeHtml(tr("wfProgressLabel", { pct: stats.progressPct }))}</span>
+          </div>
+          <div class="wf-progress-track">
+            <div class="wf-progress-fill" style="width:${stats.progressPct}%"></div>
+          </div>
+        </button>
+      `;
+    })
+    .join("");
+
+  listEl.querySelectorAll<HTMLButtonElement>("[data-wf-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      selectedWorkflowId = btn.dataset.wfId ?? null;
+      renderWorkflows(false);
+    });
+  });
+
+  if (isSilentPoll && document.activeElement && detailEl.contains(document.activeElement)) {
+    return;
+  }
+
+  const wf = workflows.find((w) => w.workflowId === selectedWorkflowId);
+  if (!wf) {
+    detailEl.innerHTML = `<div class="empty-state">${escapeHtml(tr("wfSelectHint"))}</div>`;
+    return;
+  }
+
+  const stats = computeUiWorkflowStats(wf);
+  const wfMessages = (dashboard?.peerMessages ?? [])
+    .filter((m) => m.workflowId === wf.workflowId || m.to === `workflow:${wf.workflowId}`)
+    .slice(0, 8);
+
+  detailEl.innerHTML = `
+    <div class="card-head">
+      <div style="min-width:0;flex:1">
+        <div class="card-title-group">
+          <span class="card-title-ico ico-accent">${icon("gitBranch", 15)}</span>
+          <span class="card-title">${escapeHtml(wf.title)}</span>
+          <span class="code-chip">${escapeHtml(wf.workflowId)}</span>
+          <span class="pill ${wf.status === "completed" ? "done" : "running"}">${escapeHtml(wfRunStatusLabel(wf.status))}</span>
+        </div>
+        <div class="muted" style="margin-top:4px">${escapeHtml(wf.goal)}</div>
+        ${wf.cwd ? `<div class="detail-cwd">${icon("folder", 11)}<span>${escapeHtml(wf.cwd)}</span></div>` : ""}
+      </div>
+      <div class="btn-group">
+        <button type="button" class="btn" id="btn-wf-copy">${icon("copy", 12)}<span>${escapeHtml(tr("btnCopyId"))}</span></button>
+        <button type="button" class="btn btn-warning" id="btn-wf-archive">${icon("archive", 12)}<span>${escapeHtml(tr("wfArchiveBtn"))}</span></button>
+      </div>
+    </div>
+
+    <div class="card-stack">
+      <div class="session-card-head">
+        <span class="muted">${escapeHtml(tr("wfProgressLabel", { pct: stats.progressPct }))} (${stats.doneCount}/${wf.tasks.length})</span>
+        ${wf.participants.length > 0 ? `<span class="muted">${escapeHtml(wf.participants.map((p) => p.slice(0, 14)).join(", "))}</span>` : ""}
+      </div>
+      <div class="wf-progress-track">
+        <div class="wf-progress-fill" style="width:${stats.progressPct}%"></div>
+      </div>
+
+      ${wf.tasks
+        .map((task) => {
+          const isReady = stats.readyIds.has(task.taskId);
+          const cardCls =
+            task.status === "done"
+              ? "is-done"
+              : task.status === "blocked" || task.status === "failed"
+                ? "is-blocked"
+                : isReady
+                  ? "is-ready"
+                  : "";
+          const pillCls =
+            task.status === "done"
+              ? "done"
+              : task.status === "in_progress" || task.status === "in_review"
+                ? "running"
+                : task.status === "blocked" || task.status === "failed"
+                  ? "danger"
+                  : "";
+          return `
+            <div class="wf-task-card ${cardCls}" data-task-id="${escapeHtml(task.taskId)}">
+              <div class="session-card-head">
+                <span class="session-title" style="display:inline-flex;align-items:center;gap:6px">
+                  <span class="code-chip">${escapeHtml(task.taskId)}</span>
+                  <span>${escapeHtml(task.title)}</span>
+                </span>
+                <div class="btn-group">
+                  ${isReady ? `<span class="pill role">${escapeHtml(tr("wfReadyTag"))}</span>` : ""}
+                  <span class="pill ${pillCls}">${escapeHtml(wfTaskStatusLabel(task.status))}</span>
+                </div>
+              </div>
+              <div class="session-meta">
+                ${task.stage ? `<span class="pill">${escapeHtml(task.stage)}</span>` : ""}
+                ${task.role ? `<span class="pill role-${task.role}">${icon(ROLE_ICONS[task.role], 10)}${escapeHtml(roleLabel(task.role))}</span>` : ""}
+                ${task.assignee ? `<span class="code-chip">${escapeHtml(task.assignee.slice(0, 22))}</span>` : ""}
+                ${task.dependsOn?.length ? `<span class="muted">${escapeHtml(tr("wfDepsTag", { deps: task.dependsOn.join(", ") }))}</span>` : ""}
+              </div>
+              ${task.description ? `<div class="muted">${escapeHtml(task.description)}</div>` : ""}
+              ${task.resultSummary ? `<div class="turn-reply">${escapeHtml(task.resultSummary)}</div>` : ""}
+              ${task.files?.length ? `<div class="artifact-line">${icon("fileDiff", 11)}<span>${escapeHtml(task.files.join(", "))}</span></div>` : ""}
+              <div class="wf-task-dispatch-row">
+                ${
+                  task.status !== "done"
+                    ? `
+                      <input type="text" class="input" style="flex:1;min-width:140px" list="peer-targets-list" data-task-target placeholder="${escapeHtml(tr("wfDispatchTargetPlaceholder"))}" value="${escapeHtml(task.assignee || task.role || "")}" />
+                      <button type="button" class="btn btn-primary" data-task-dispatch>${icon("play", 11)}<span>${escapeHtml(tr("wfDispatchBtn"))}</span></button>
+                    `
+                    : ""
+                }
+                <button type="button" class="btn btn-subtle" data-task-status="in_progress">${escapeHtml(tr("wfStatusInProgress"))}</button>
+                <button type="button" class="btn btn-subtle" data-task-status="in_review">${escapeHtml(tr("wfStatusInReview"))}</button>
+                <button type="button" class="btn btn-success" data-task-status="done">${icon("checkCircle", 11)}<span>${escapeHtml(tr("wfStatusDone"))}</span></button>
+                <button type="button" class="btn btn-danger" data-task-status="blocked">${escapeHtml(tr("wfStatusBlocked"))}</button>
+              </div>
+            </div>
+          `;
+        })
+        .join("")}
+
+      ${
+        wfMessages.length > 0
+          ? `<div class="card-stack" style="padding:4px 0 0">
+              ${wfMessages
+                .map(
+                  (m) => `
+                    <div class="item-card">
+                      <div class="session-card-head">
+                        <span class="pill role">#${m.seq} · ${escapeHtml(m.kind)}</span>
+                        <span class="muted">${escapeHtml(m.from)} → ${escapeHtml(m.to)}</span>
+                      </div>
+                      <div class="session-title">${escapeHtml(m.title)}</div>
+                      <div class="muted">${escapeHtml(m.message.slice(0, 260))}</div>
+                    </div>
+                  `,
+                )
+                .join("")}
+            </div>`
+          : ""
+      }
+    </div>
+
+    <div class="wf-sync-bar">
+      <input type="text" id="wf-sync-input" class="input" style="flex:1" placeholder="${escapeHtml(tr("wfSyncPlaceholder"))}" />
+      <button type="button" class="btn btn-primary" id="btn-wf-sync">${icon("radio", 12)}<span>${escapeHtml(tr("wfSyncBtn"))}</span></button>
+    </div>
+  `;
+
+  const copyWfBtn = document.getElementById("btn-wf-copy") as HTMLButtonElement | null;
+  copyWfBtn?.addEventListener("click", () => {
+    void copyText(`workflow:${wf.workflowId}`, "Workflow ID", copyWfBtn);
+  });
+
+  document.getElementById("btn-wf-archive")?.addEventListener("click", async () => {
+    const res = await callTool("update_workflow_task", {
+      workflow_id: wf.workflowId,
+      task_id: "_workflow",
+      workflow_status: "archived",
+    });
+    if (res) {
+      showToast(tr("wfArchivedToast", { id: wf.workflowId }));
+      selectedWorkflowId = null;
+      await refreshDashboard(false);
+    }
+  });
+
+  detailEl.querySelectorAll<HTMLElement>("[data-task-id]").forEach((card) => {
+    const taskId = card.dataset.taskId!;
+    card.querySelector<HTMLButtonElement>("[data-task-dispatch]")?.addEventListener("click", async () => {
+      const targetInput = card.querySelector<HTMLInputElement>("[data-task-target]");
+      const modelEl = $("compose-model") as HTMLSelectElement;
+      const effortEl = $("compose-effort") as HTMLSelectElement;
+      const target = targetInput?.value.trim() || undefined;
+      const res = await callTool<{ dispatchResult?: { targetPeer?: string } }>(
+        "dispatch_workflow_task",
+        {
+          workflow_id: wf.workflowId,
+          task_id: taskId,
+          target,
+          model: modelEl.value || undefined,
+          effort: effortEl.value || undefined,
+          force: true,
+        },
+      );
+      if (res) {
+        showToast(
+          tr("wfTaskDispatchedToast", {
+            taskId,
+            target: res.dispatchResult?.targetPeer ?? target ?? "-",
+          }),
+        );
+        await refreshDashboard(false);
+      }
+    });
+
+    card.querySelectorAll<HTMLButtonElement>("[data-task-status]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const nextStatus = btn.dataset.taskStatus as WorkflowTaskStatus;
+        const res = await callTool("update_workflow_task", {
+          workflow_id: wf.workflowId,
+          task_id: taskId,
+          status: nextStatus,
+        });
+        if (res) {
+          showToast(tr("wfTaskUpdatedToast", { taskId, status: wfTaskStatusLabel(nextStatus) }));
+          await refreshDashboard(false);
+        }
+      });
+    });
+  });
+
+  document.getElementById("btn-wf-sync")?.addEventListener("click", async () => {
+    const syncInput = document.getElementById("wf-sync-input") as HTMLInputElement | null;
+    const text = syncInput?.value.trim();
+    if (!text) return;
+    const res = await callTool("send_peer_message", {
+      from_session: "ui",
+      to: `workflow:${wf.workflowId}`,
+      kind: "sync",
+      title: `Sync: ${wf.title}`,
+      message: text,
+      workflow_id: wf.workflowId,
+    });
+    if (res && syncInput) {
+      syncInput.value = "";
+      showToast(tr("wfSyncSentToast", { id: wf.workflowId }));
+      await refreshDashboard(false);
+    }
+  });
+}
+
+function renderAgyConversations(isSilentPoll = false): void {
   const listEl = $("agy-list");
+  if (isSilentPoll && openAgyPeerComposeId && document.activeElement && listEl.contains(document.activeElement)) {
+    return;
+  }
   const countEl = $("agy-count");
   const all: AgyConversationMeta[] = dashboard?.agyConversations ?? [];
+  const peerMsgs = dashboard?.peerMessages ?? [];
   const query = agySearchQuery.trim().toLowerCase();
   const filtered = query
     ? all.filter(
@@ -972,15 +1339,23 @@ function renderAgyConversations(): void {
   }
 
   listEl.innerHTML = filtered
-    .map(
-      (c) => `
+    .map((c) => {
+      const targetKey = `agy:${c.conversationId}`;
+      const unreadForConv = peerMsgs.filter(
+        (m) => m.to === targetKey && m.deliveryStatus !== "read",
+      ).length;
+      const isPeerOpen = openAgyPeerComposeId === c.conversationId;
+      return `
         <div class="item-card" data-agy-id="${escapeHtml(c.conversationId)}">
           <div class="session-card-head">
             <span class="session-title" style="display:inline-flex;align-items:center;gap:6px">
               ${icon("agentAgy", 14)}
               <span>${escapeHtml(c.title)}</span>
             </span>
-            <span class="pill">${escapeHtml(tr("agyMsgCount", { count: c.messageCount }))}</span>
+            <div class="btn-group">
+              ${unreadForConv > 0 ? `<span class="pill pill-peer-queued">${escapeHtml(tr("agyPeerUnread", { count: unreadForConv }))}</span>` : ""}
+              <span class="pill">${escapeHtml(tr("agyMsgCount", { count: c.messageCount }))}</span>
+            </div>
           </div>
           <div class="session-meta">
             <span class="code-chip">agy:${escapeHtml(c.shortId)}</span>
@@ -990,14 +1365,34 @@ function renderAgyConversations(): void {
           ${c.preview ? `<div class="session-preview">${escapeHtml(c.preview)}</div>` : ""}
           <div class="item-actions">
             <button type="button" class="btn" data-agy-copy>${icon("copy", 12)}<span>${escapeHtml(tr("btnCopyId"))}</span></button>
+            <button type="button" class="btn btn-primary" data-agy-peer-toggle>${icon("radio", 12)}<span>${escapeHtml(tr("agySendPeerBtn"))}</span></button>
             <button type="button" class="btn" data-agy-fill>${icon("link", 12)}<span>${escapeHtml(tr("agyFillComposer"))}</span></button>
-            <button type="button" class="btn btn-primary" data-agy-handoff="dev">${icon("code", 12)}<span>${escapeHtml(tr("agyHandoffDev"))}</span></button>
+            <button type="button" class="btn" data-agy-handoff="dev">${icon("code", 12)}<span>${escapeHtml(tr("agyHandoffDev"))}</span></button>
             <button type="button" class="btn" data-agy-handoff="review">${icon("shieldCheck", 12)}<span>${escapeHtml(tr("agyHandoffReview"))}</span></button>
             <button type="button" class="btn" data-agy-handoff="test">${icon("flask", 12)}<span>${escapeHtml(tr("agyHandoffTest"))}</span></button>
           </div>
+          ${
+            isPeerOpen
+              ? `<div class="inline-peer-box">
+                  <div class="peer-composer-row">
+                    <input type="text" class="input" style="flex:1" data-agy-peer-title placeholder="${escapeHtml(tr("agyPeerTitlePlaceholder"))}" />
+                    <select class="select" data-agy-peer-kind style="width:105px">
+                      <option value="message">message</option>
+                      <option value="task">task</option>
+                      <option value="sync">sync</option>
+                      <option value="progress">progress</option>
+                    </select>
+                  </div>
+                  <div class="peer-composer-row">
+                    <input type="text" class="input" style="flex:1" data-agy-peer-msg placeholder="${escapeHtml(tr("agyPeerMsgPlaceholder"))}" />
+                    <button type="button" class="btn btn-primary" data-agy-peer-send>${icon("send", 12)}<span>${escapeHtml(tr("btnSend"))}</span></button>
+                  </div>
+                </div>`
+              : ""
+          }
         </div>
-      `,
-    )
+      `;
+    })
     .join("");
 
   listEl.querySelectorAll<HTMLElement>("[data-agy-id]").forEach((card) => {
@@ -1006,6 +1401,38 @@ function renderAgyConversations(): void {
     const copyBtn = card.querySelector<HTMLButtonElement>("[data-agy-copy]");
     copyBtn?.addEventListener("click", () => {
       void copyText(ref, tr("copyLabelAgy"), copyBtn);
+    });
+    card.querySelector("[data-agy-peer-toggle]")?.addEventListener("click", () => {
+      openAgyPeerComposeId = openAgyPeerComposeId === convId ? null : convId;
+      renderAgyConversations(false);
+    });
+    card.querySelector("[data-agy-peer-send]")?.addEventListener("click", async () => {
+      const titleInput = card.querySelector<HTMLInputElement>("[data-agy-peer-title]");
+      const msgInput = card.querySelector<HTMLInputElement>("[data-agy-peer-msg]");
+      const kindSel = card.querySelector<HTMLSelectElement>("[data-agy-peer-kind]");
+      const msgText = msgInput?.value.trim();
+      if (!msgText) return;
+      const titleText = titleInput?.value.trim() || msgText.slice(0, 48);
+      const res = await callTool<{ message?: PeerMessage; targetPeer?: string }>(
+        "send_peer_message",
+        {
+          from_session: "ui",
+          to: ref,
+          kind: kindSel?.value || "message",
+          title: titleText,
+          message: msgText,
+        },
+      );
+      if (res) {
+        openAgyPeerComposeId = null;
+        showToast(
+          tr("agyPeerSent", {
+            target: `agy:${convId.slice(0, 8)}`,
+            seq: res.message?.seq ?? "-",
+          }),
+        );
+        await refreshDashboard(false);
+      }
     });
     card.querySelector("[data-agy-fill]")?.addEventListener("click", () => {
       ($("compose-target-id") as HTMLInputElement).value = ref;
@@ -1049,17 +1476,158 @@ function renderAgyConversations(): void {
   });
 }
 
-function renderInbox(): void {
+function syncPeerTargetsDatalist(): void {
+  const datalist = document.getElementById("peer-targets-list");
+  if (!datalist || !dashboard) return;
+  const opts: string[] = [
+    "dev",
+    "review",
+    "test",
+    "broadcast",
+    "new:codex",
+    "new:agy",
+    ...(dashboard.workflows ?? []).map((w) => `workflow:${w.workflowId}`),
+    ...(dashboard.agyConversations ?? []).map((c) => `agy:${c.conversationId}`),
+    ...(dashboard.sessions ?? []).slice(0, 20).map((s) => `codex:${s.sessionId}`),
+  ];
+  const unique = Array.from(new Set(opts));
+  datalist.innerHTML = unique.map((val) => `<option value="${escapeHtml(val)}"></option>`).join("");
+}
+
+function renderInbox(isSilentPoll = false): void {
+  syncPeerTargetsDatalist();
+
+  const peerListEl = $("peer-messages-list");
+  const peerCountEl = $("peer-bus-count");
   const pendingEl = $("pending-list");
   const messagesEl = $("messages-list");
   const pendingCount = $("pending-count");
   const messagesCount = $("messages-count");
 
+  const peerMessages = dashboard?.peerMessages ?? [];
   const pending = dashboard?.pendingRequests ?? [];
   const messages = dashboard?.inbox ?? [];
 
+  peerCountEl.textContent = String(peerMessages.length);
   pendingCount.textContent = String(pending.length);
   messagesCount.textContent = String(messages.length);
+
+  if (peerMessages.length === 0) {
+    peerListEl.innerHTML = `<div class="empty-state">${escapeHtml(tr("peerBusEmpty"))}</div>`;
+  } else {
+    peerListEl.innerHTML = peerMessages
+      .slice(0, 40)
+      .map((m) => {
+        const statusCls =
+          m.deliveryStatus === "read"
+            ? "pill-peer-read"
+            : m.deliveryStatus === "queued"
+              ? "pill-peer-queued"
+              : "pill-peer-delivered";
+        return `
+          <div class="item-card" data-peer-msg-seq="${m.seq}">
+            <div class="session-card-head">
+              <div class="btn-group">
+                <span class="pill role">#${m.seq} · ${escapeHtml(m.kind)}${m.priority === "high" ? " !" : ""}</span>
+                <span class="pill ${statusCls}">${escapeHtml(m.deliveryStatus)}</span>
+                ${m.workflowId ? `<span class="code-chip">${escapeHtml(m.workflowId)}${m.taskId ? `/${escapeHtml(m.taskId)}` : ""}</span>` : ""}
+              </div>
+              <span class="muted">${escapeHtml(m.from.slice(0, 18))} → ${escapeHtml(m.to.slice(0, 18))}</span>
+            </div>
+            <div class="session-title">${escapeHtml(m.title)}</div>
+            <div class="turn-reply">${escapeHtml(m.message)}</div>
+            ${m.files?.length ? `<div class="artifact-line">${icon("fileDiff", 11)}<span>${escapeHtml(m.files.join(", "))}</span></div>` : ""}
+            <div class="item-actions">
+              ${
+                canMessageHost
+                  ? `<button type="button" class="btn btn-primary" data-peer-deliver>${icon("messagePlus", 12)}<span>${escapeHtml(tr("peerDeliverChatBtn"))}</span></button>`
+                  : ""
+              }
+              ${
+                canUpdateModelContext
+                  ? `<button type="button" class="btn" data-peer-attach>${icon("paperclip", 12)}<span>${escapeHtml(tr("btnAttachCtx"))}</span></button>`
+                  : ""
+              }
+              <button type="button" class="btn" data-peer-reply>${icon("send", 12)}<span>${escapeHtml(tr("peerReplyBtn"))}</span></button>
+              ${
+                m.deliveryStatus !== "read"
+                  ? `<button type="button" class="btn btn-subtle" data-peer-ack>${icon("check", 12)}<span>${escapeHtml(tr("peerMarkReadBtn"))}</span></button>`
+                  : ""
+              }
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    peerListEl.querySelectorAll<HTMLElement>("[data-peer-msg-seq]").forEach((card) => {
+      const seq = Number(card.dataset.peerMsgSeq);
+      const msg = peerMessages.find((item) => item.seq === seq);
+      if (!msg) return;
+
+      card.querySelector("[data-peer-deliver]")?.addEventListener("click", async () => {
+        try {
+          await app.sendMessage({
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: tr("hostPeerPrompt", {
+                  from: msg.from,
+                  seq: msg.seq,
+                  kind: msg.kind,
+                  title: msg.title,
+                  message: msg.message.slice(0, 4000),
+                }),
+              },
+            ],
+          });
+          showToast(tr("peerDeliveredToChat", { seq: msg.seq }));
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), true);
+        }
+      });
+
+      card.querySelector("[data-peer-attach]")?.addEventListener("click", async () => {
+        try {
+          await app.updateModelContext({
+            content: [
+              {
+                type: "text",
+                text: `[Hoshi Flow Peer #${msg.seq} | ${msg.from} -> ${msg.to} | ${msg.kind}]\n${msg.title}\n\n${msg.message.slice(0, 6000)}`,
+              },
+            ],
+          });
+          showToast(tr("toastAttachedCtx"));
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), true);
+        }
+      });
+
+      card.querySelector("[data-peer-reply]")?.addEventListener("click", () => {
+        ($("peer-compose-to") as HTMLInputElement).value = msg.from;
+        ($("peer-compose-kind") as HTMLSelectElement).value = "reply";
+        ($("peer-compose-title") as HTMLInputElement).value = msg.title.startsWith("Re:")
+          ? msg.title
+          : `Re: ${msg.title}`;
+        ($("peer-compose-msg") as HTMLInputElement).focus();
+      });
+
+      card.querySelector("[data-peer-ack]")?.addEventListener("click", async () => {
+        await callTool("get_peer_messages", {
+          session_ref: msg.to,
+          ack_up_to_seq: msg.seq,
+          limit: 1,
+        });
+        showToast(tr("peerMarkedRead"));
+        await refreshDashboard(false);
+      });
+    });
+  }
+
+  if (isSilentPoll && document.activeElement && pendingEl.contains(document.activeElement)) {
+    return;
+  }
 
   if (pending.length === 0) {
     pendingEl.innerHTML = `<div class="empty-state">${escapeHtml(tr("inboxPendingEmpty"))}</div>`;
@@ -1392,14 +1960,18 @@ function renderAll(isSilentPoll = false): void {
   const isSessionsView =
     activeTab === "all" || activeTab === "dev" || activeTab === "review" || activeTab === "test";
   $("main-workspace").classList.toggle("hidden", !isSessionsView);
+  $("workflows-view").classList.toggle("hidden", activeTab !== "workflows");
   $("agy-view").classList.toggle("hidden", activeTab !== "agy");
   $("inbox-view").classList.toggle("hidden", activeTab !== "inbox");
   $("settings-view").classList.toggle("hidden", activeTab !== "settings");
 
-  if (activeTab === "inbox") {
-    renderInbox();
+  if (activeTab === "workflows") {
+    syncPeerTargetsDatalist();
+    renderWorkflows(isSilentPoll);
+  } else if (activeTab === "inbox") {
+    renderInbox(isSilentPoll);
   } else if (activeTab === "agy") {
-    renderAgyConversations();
+    renderAgyConversations(isSilentPoll);
   } else if (activeTab === "settings") {
     // Avoid closing an open dropdown in Settings during background silent polling.
     if (!isSilentPoll) {
@@ -1605,6 +2177,73 @@ function setupUiEvents(): void {
     showToast(tr("toastInterrupted"));
     await refreshDashboard(false);
   });
+
+  $("btn-wf-create").addEventListener("click", async () => {
+    const titleEl = $("wf-create-title") as HTMLInputElement;
+    const goalEl = $("wf-create-goal") as HTMLTextAreaElement;
+    const cwdEl = $("wf-create-cwd") as HTMLInputElement;
+    const tplEl = $("wf-create-template") as HTMLSelectElement;
+    const title = titleEl.value.trim();
+    const goal = goalEl.value.trim();
+    if (!title || !goal) return;
+    const res = await callTool<{ workflow?: WorkflowRun }>("create_workflow", {
+      title,
+      goal,
+      template: tplEl.value || "feature_dev",
+      cwd: cwdEl.value.trim() || undefined,
+    });
+    if (res?.workflow) {
+      titleEl.value = "";
+      goalEl.value = "";
+      selectedWorkflowId = res.workflow.workflowId;
+      showToast(tr("wfCreatedToast", { id: res.workflow.workflowId, title: res.workflow.title }));
+      await refreshDashboard(false);
+    }
+  });
+
+  const handlePeerSend = async () => {
+    const toEl = $("peer-compose-to") as HTMLInputElement;
+    const kindEl = $("peer-compose-kind") as HTMLSelectElement;
+    const titleEl = $("peer-compose-title") as HTMLInputElement;
+    const msgEl = $("peer-compose-msg") as HTMLInputElement;
+    const to = toEl.value.trim();
+    const message = msgEl.value.trim();
+    if (!to || !message) return;
+    const title = titleEl.value.trim() || message.slice(0, 48);
+    const res = await callTool<{ message?: PeerMessage; targetPeer?: string; delivery?: string }>(
+      "send_peer_message",
+      {
+        from_session: "ui",
+        to,
+        kind: kindEl.value || "message",
+        title,
+        message,
+      },
+    );
+    if (res) {
+      titleEl.value = "";
+      msgEl.value = "";
+      showToast(
+        tr("peerSentToast", {
+          seq: res.message?.seq ?? "-",
+          target: res.targetPeer ?? to,
+          delivery: res.delivery ?? "ok",
+        }),
+      );
+      await refreshDashboard(false);
+    }
+  };
+
+  $("btn-peer-send").addEventListener("click", () => {
+    void handlePeerSend();
+  });
+
+  $("peer-compose-msg").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      void handlePeerSend();
+    }
+  });
 }
 
 function startPolling(): void {
@@ -1613,6 +2252,7 @@ function startPolling(): void {
     if (!autoPoll || !dashboard) return;
     const shouldPoll =
       activeTab === "inbox" ||
+      activeTab === "workflows" ||
       dashboard.pendingRequests.length > 0 ||
       dashboard.sessions.some((s) => s.turnStatus === "inProgress");
     if (shouldPoll) {

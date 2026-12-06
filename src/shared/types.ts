@@ -235,9 +235,106 @@ export interface RuntimeEndpointInfo {
   dataDir: string;
 }
 
+export type PeerMessageKind =
+  | "message"
+  | "task"
+  | "progress"
+  | "sync"
+  | "handoff"
+  | "blocker"
+  | "reply";
+
+export type PeerDeliveryStatus = "queued" | "delivered_live" | "delivered_hook" | "read";
+
+export interface RegisteredPeer {
+  peerId: string;
+  platform: SessionPlatform;
+  sessionId: string;
+  shortId: string;
+  title?: string;
+  role?: SessionRole;
+  cwd?: string;
+  workspacePaths?: string[];
+  workflowIds?: string[];
+  lastSeenAt: string;
+}
+
+export interface PeerMessage {
+  id: string;
+  seq: number;
+  createdAt: string;
+  from: string;
+  fromLabel?: string;
+  to: string;
+  toLabel?: string;
+  kind: PeerMessageKind;
+  priority: "normal" | "high";
+  title: string;
+  message: string;
+  workflowId?: string;
+  taskId?: string;
+  files?: string[];
+  artifacts?: string[];
+  replyToId?: string;
+  requiresReply?: boolean;
+  deliveryStatus: PeerDeliveryStatus;
+  deliveredAt?: string;
+  readAt?: string;
+  deliveredTo?: string[];
+  readBy?: string[];
+}
+
+export type WorkflowStatus = "active" | "paused" | "completed" | "archived";
+
+export type WorkflowTaskStatus =
+  | "pending"
+  | "in_progress"
+  | "blocked"
+  | "in_review"
+  | "done"
+  | "failed";
+
+export type WorkflowTemplate = "custom" | "feature_dev" | "bugfix" | "parallel_review";
+
+export interface WorkflowTask {
+  taskId: string;
+  title: string;
+  description?: string;
+  stage?: string;
+  assignee?: string;
+  assigneePlatform?: SessionPlatform;
+  role?: SessionRole;
+  model?: string;
+  effort?: ReasoningEffort;
+  dependsOn?: string[];
+  status: WorkflowTaskStatus;
+  progressPct?: number;
+  progressNote?: string;
+  files?: string[];
+  artifacts?: string[];
+  resultSummary?: string;
+  dispatchedSessionId?: string;
+  updatedAt: string;
+  updatedBy?: string;
+}
+
+export interface WorkflowRun {
+  workflowId: string;
+  title: string;
+  goal: string;
+  cwd?: string;
+  owner?: string;
+  participants: string[];
+  status: WorkflowStatus;
+  tasks: WorkflowTask[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface BridgeStateFile {
   version: 1;
   nextSeq: number;
+  nextPeerSeq: number;
   roleBindings: Partial<Record<SessionRole, string>>;
   sessionRoles: Record<
     string,
@@ -253,6 +350,9 @@ export interface BridgeStateFile {
   pendingQuestions: Record<string, PendingRequest>;
   modelDefaultEfforts: Record<string, ReasoningEffort>;
   roleDefaults: Partial<Record<SessionRole, RoleDefaultOverride>>;
+  peers: Record<string, RegisteredPeer>;
+  peerMessages: PeerMessage[];
+  workflows: Record<string, WorkflowRun>;
   uiLocale?: UiLocale;
 }
 
@@ -281,6 +381,9 @@ export interface DashboardSnapshot {
   agyConversations: AgyConversationMeta[];
   pendingRequests: PendingRequest[];
   inbox: BridgeMessage[];
+  peers: RegisteredPeer[];
+  peerMessages: PeerMessage[];
+  workflows: WorkflowRun[];
   models: CodexModelSummary[];
   modelDefaultEfforts: Record<string, ReasoningEffort>;
   roleDefaults: Partial<Record<SessionRole, RoleDefaultOverride>>;

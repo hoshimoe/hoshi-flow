@@ -8,7 +8,17 @@ import {
   resolveAgyConversationId,
 } from "../shared/agyConversations.js";
 import { StateStore, resolveSharedDataDir } from "../shared/stateStore.js";
-import type { BridgeMessageKind, PendingRequest, SessionRole } from "../shared/types.js";
+import type {
+  BridgeMessageKind,
+  PeerMessageKind,
+  PendingRequest,
+  SessionPlatform,
+  SessionRole,
+  WorkflowRun,
+  WorkflowStatus,
+  WorkflowTask,
+  WorkflowTaskStatus,
+} from "../shared/types.js";
 
 const ROLE_ENUM = z.enum(["dev", "review", "test"]);
 const KIND_ENUM = z.enum(["progress", "finding", "blocker", "handoff", "completed"]);
@@ -16,6 +26,38 @@ const ACTION_ENUM = z.enum(["handoff", "resume", "review"]);
 const PLATFORM_ENUM = z.enum(["codex", "agy"]);
 const EFFORT_ENUM = z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const SANDBOX_ENUM = z.enum(["read-only", "workspace-write", "danger-full-access"]);
+const PEER_KIND_ENUM = z.enum([
+  "message",
+  "task",
+  "progress",
+  "sync",
+  "handoff",
+  "blocker",
+  "reply",
+]);
+const PRIORITY_ENUM = z.enum(["normal", "high"]);
+const WORKFLOW_TEMPLATE_ENUM = z.enum(["custom", "feature_dev", "bugfix", "parallel_review"]);
+const WORKFLOW_STATUS_ENUM = z.enum(["active", "paused", "completed", "archived"]);
+const WORKFLOW_TASK_STATUS_ENUM = z.enum([
+  "pending",
+  "in_progress",
+  "blocked",
+  "in_review",
+  "done",
+  "failed",
+]);
+const WORKFLOW_TASK_INPUT_SCHEMA = z.object({
+  task_id: z.string().min(1).optional(),
+  title: z.string().min(1),
+  description: z.string().optional(),
+  stage: z.string().optional(),
+  assignee: z.string().optional(),
+  assignee_platform: PLATFORM_ENUM.optional(),
+  role: ROLE_ENUM.optional(),
+  model: z.string().optional(),
+  effort: EFFORT_ENUM.optional(),
+  depends_on: z.array(z.string()).optional(),
+});
 
 async function forwardToLiveBridge(
   store: StateStore,
@@ -66,7 +108,7 @@ export function createCodexReverseStdioServer(dataDir?: string): McpServer {
   const store = new StateStore(dataDir ?? resolveSharedDataDir());
   const server = new McpServer({
     name: "hoshi-flow-reverse",
-    version: "0.2.0",
+    version: "0.3.0",
   });
 
   server.registerTool(
@@ -441,7 +483,350 @@ export function createCodexReverseStdioServer(dataDir?: string): McpServer {
       }
       return {
         isError: true,
-        content: [{ type: "text", text: `AGY Bridge 目前離線（${live.reason}），無法透過橋接取消封存。` }],
+        content: [{ type: "text", text: `Hoshi Flow 目前離線（${live.reason}），無法透過橋接取消封存。` }],
+      };
+    },
+  );
+
+  server.registerTool(
+    "send_peer_message",
+    {
+      title: "同來源／跨平台傳訊與派發任務",
+      description:
+        "向任意 Codex 會話（codex:<id> / dev / review / test）、AGY 對話（agy:<id>）、工作流（workflow:<wfId>）或全體廣播（broadcast）傳送訊息、進度同步或任務；離線時自動寫入共用同儕佇列。",
+      inputSchema: {
+        to: z.string().min(1),
+        title: z.string().min(1),
+        message: z.string().min(1),
+        kind: PEER_KIND_ENUM.optional(),
+        priority: PRIORITY_ENUM.optional(),
+        from_session: z.string().optional(),
+        from_label: z.string().optional(),
+        workflow_id: z.string().optional(),
+        task_id: z.string().optional(),
+        files: z.array(z.string()).optional(),
+        artifacts: z.array(z.string()).optional(),
+        reply_to_id: z.string().optional(),
+        requires_reply: z.boolean().optional(),
+        deliver_live: z.boolean().optional(),
+        cwd: z.string().optional(),
+        model: z.string().optional(),
+        effort: EFFORT_ENUM.optional(),
+        sandbox: SANDBOX_ENUM.optional(),
+        wait_seconds: z.number().min(0).max(300).optional(),
+      },
+    },
+    async (args) => {
+      const live = await forwardToLiveBridge(
+        store,
+        "send_peer_message",
+        args,
+        Math.max(15_000, ((args.wait_seconds ?? 0) + 15) * 1000),
+      );
+      if (live.forwarded) {
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ...live.result, mode: "live_http" }, null, 2) }],
+          structuredContent: { ...live.result, mode: "live_http" },
+        };
+      }
+      const msg = store.appendPeerMessage({
+        from: args.from_session?.trim() || "codex:unknown",
+        fromLabel: args.from_label,
+        to: args.to.trim(),
+        kind: (args.kind as PeerMessageKind | undefined) ?? "message",
+        priority: args.priority ?? (args.kind === "blocker" || args.kind === "task" ? "high" : "normal"),
+        title: args.title,
+        message: args.message,
+        workflowId: args.workflow_id,
+        taskId: args.task_id,
+        files: args.files,
+        artifacts: args.artifacts,
+        replyToId: args.reply_to_id,
+        requiresReply: args.requires_reply,
+        deliveryStatus: "queued",
+      });
+      const fallback = {
+        ok: true,
+        mode: "offline_queued",
+        message: msg,
+        delivery: "queued",
+        targetPeer: msg.to,
+      };
+      return {
+        content: [{ type: "text", text: JSON.stringify(fallback, null, 2) }],
+        structuredContent: fallback,
+      };
+    },
+  );
+
+  server.registerTool(
+    "get_peer_messages",
+    {
+      title: "讀取／等待同儕訊息",
+      description: "讀取或長輪詢指定會話或工作流的同儕訊息與進度同步。",
+      inputSchema: {
+        session_ref: z.string().optional(),
+        workflow_id: z.string().optional(),
+        unread_only: z.boolean().optional(),
+        since_seq: z.number().int().min(0).optional(),
+        ack_up_to_seq: z.number().int().min(0).optional(),
+        wait_seconds: z.number().min(0).max(120).optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      },
+    },
+    async (args) => {
+      const waitSec = args.wait_seconds ?? 0;
+      const live = await forwardToLiveBridge(
+        store,
+        "get_peer_messages",
+        args,
+        Math.max(10_000, (waitSec + 15) * 1000),
+      );
+      if (live.forwarded) {
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ...live.result, mode: "live_http" }, null, 2) }],
+          structuredContent: { ...live.result, mode: "live_http" },
+        };
+      }
+      const targetPeer = args.session_ref?.trim() || "all";
+      let ackedCount = 0;
+      if (typeof args.ack_up_to_seq === "number") {
+        ackedCount = store.markPeerMessagesRead(
+          args.ack_up_to_seq,
+          targetPeer === "all" ? undefined : targetPeer,
+        );
+      }
+      const listed = store.listPeerMessages({
+        targetPeer,
+        workflowId: args.workflow_id,
+        unreadOnly: args.unread_only,
+        sinceSeq: args.since_seq,
+        limit: args.limit ?? 30,
+      });
+      const fallback = {
+        mode: "offline_store",
+        targetPeer,
+        messages: listed.messages,
+        lastSeq: listed.lastSeq,
+        ackedCount,
+      };
+      return {
+        content: [{ type: "text", text: JSON.stringify(fallback, null, 2) }],
+        structuredContent: fallback,
+      };
+    },
+  );
+
+  server.registerTool(
+    "create_workflow",
+    {
+      title: "建立多 Agent 工作流",
+      description: "建立具任務階段與相依關係的多 Agent 協作工作流。",
+      inputSchema: {
+        title: z.string().min(1),
+        goal: z.string().min(1),
+        template: WORKFLOW_TEMPLATE_ENUM.optional(),
+        cwd: z.string().optional(),
+        owner: z.string().optional(),
+        participants: z.array(z.string()).optional(),
+        tasks: z.array(WORKFLOW_TASK_INPUT_SCHEMA).optional(),
+      },
+    },
+    async (args) => {
+      const live = await forwardToLiveBridge(store, "create_workflow", args, 15_000);
+      if (live.forwarded) {
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ...live.result, mode: "live_http" }, null, 2) }],
+          structuredContent: { ...live.result, mode: "live_http" },
+        };
+      }
+      const now = new Date().toISOString();
+      const workflowId = `wf_${crypto.randomBytes(4).toString("hex")}`;
+      const tasks: WorkflowTask[] = (args.tasks ?? [{ task_id: "t1", title: "Primary Task" }]).map(
+        (t, idx) => ({
+          taskId: t.task_id?.trim() || `t${idx + 1}`,
+          title: t.title,
+          description: t.description,
+          stage: t.stage,
+          assignee: t.assignee,
+          assigneePlatform: t.assignee_platform as SessionPlatform | undefined,
+          role: t.role as SessionRole | undefined,
+          model: t.model,
+          effort: t.effort,
+          dependsOn: t.depends_on,
+          status: "pending",
+          progressPct: 0,
+          updatedAt: now,
+          updatedBy: args.owner,
+        }),
+      );
+      const wf: WorkflowRun = {
+        workflowId,
+        title: args.title,
+        goal: args.goal,
+        cwd: args.cwd,
+        owner: args.owner,
+        participants: args.participants ?? (args.owner ? [args.owner] : []),
+        status: "active",
+        tasks,
+        createdAt: now,
+        updatedAt: now,
+      };
+      store.saveWorkflow(wf);
+      const fallback = { ok: true, mode: "offline_store", workflow: wf };
+      return {
+        content: [{ type: "text", text: JSON.stringify(fallback, null, 2) }],
+        structuredContent: fallback,
+      };
+    },
+  );
+
+  server.registerTool(
+    "get_workflow",
+    {
+      title: "檢視工作流狀態",
+      description: "列出工作流或檢視指定工作流的任務進度與近期同步訊息。",
+      inputSchema: {
+        workflow_id: z.string().optional(),
+        include_archived: z.boolean().optional(),
+      },
+    },
+    async (args) => {
+      const live = await forwardToLiveBridge(store, "get_workflow", args, 10_000);
+      if (live.forwarded) {
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ...live.result, mode: "live_http" }, null, 2) }],
+          structuredContent: { ...live.result, mode: "live_http" },
+        };
+      }
+      if (!args.workflow_id) {
+        const result = {
+          mode: "offline_store",
+          workflows: store.listWorkflows(args.include_archived ?? false),
+        };
+        return {
+          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          structuredContent: result,
+        };
+      }
+      const wf = store.getWorkflow(args.workflow_id);
+      if (!wf) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `Workflow "${args.workflow_id}" not found.` }],
+        };
+      }
+      const recentMessages = store.listPeerMessages({ workflowId: wf.workflowId, limit: 30 }).messages;
+      const result = { mode: "offline_store", workflow: wf, recentMessages };
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        structuredContent: result,
+      };
+    },
+  );
+
+  server.registerTool(
+    "update_workflow_task",
+    {
+      title: "更新工作流任務進度",
+      description: "回報任務狀態、進度、摘要與變更檔案，並寫入工作流同步訊息。",
+      inputSchema: {
+        workflow_id: z.string().min(1),
+        task_id: z.string().min(1),
+        status: WORKFLOW_TASK_STATUS_ENUM.optional(),
+        workflow_status: WORKFLOW_STATUS_ENUM.optional(),
+        progress_pct: z.number().min(0).max(100).optional(),
+        progress_note: z.string().optional(),
+        result_summary: z.string().optional(),
+        files: z.array(z.string()).optional(),
+        artifacts: z.array(z.string()).optional(),
+        assignee: z.string().optional(),
+        role: ROLE_ENUM.optional(),
+        model: z.string().optional(),
+        effort: EFFORT_ENUM.optional(),
+        updated_by: z.string().optional(),
+      },
+    },
+    async (args) => {
+      const live = await forwardToLiveBridge(store, "update_workflow_task", args, 15_000);
+      if (live.forwarded) {
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ...live.result, mode: "live_http" }, null, 2) }],
+          structuredContent: { ...live.result, mode: "live_http" },
+        };
+      }
+      const wf = store.mutateWorkflow(args.workflow_id, (draft) => {
+        if (args.workflow_status) draft.status = args.workflow_status as WorkflowStatus;
+        if (args.task_id !== "_workflow") {
+          const task = draft.tasks.find((t) => t.taskId === args.task_id);
+          if (!task) throw new Error(`Task "${args.task_id}" not found.`);
+          if (args.status) task.status = args.status as WorkflowTaskStatus;
+          if (typeof args.progress_pct === "number") task.progressPct = args.progress_pct;
+          else if (args.status === "done") task.progressPct = 100;
+          if (args.progress_note !== undefined) task.progressNote = args.progress_note;
+          if (args.result_summary !== undefined) task.resultSummary = args.result_summary;
+          if (args.files?.length) task.files = Array.from(new Set([...(task.files ?? []), ...args.files]));
+          if (args.artifacts?.length)
+            task.artifacts = Array.from(new Set([...(task.artifacts ?? []), ...args.artifacts]));
+          if (args.assignee) task.assignee = args.assignee;
+          task.updatedAt = new Date().toISOString();
+          task.updatedBy = args.updated_by;
+        }
+        return { ...draft };
+      });
+      store.appendPeerMessage({
+        from: args.updated_by || "codex:offline",
+        to: `workflow:${wf.workflowId}`,
+        kind: args.status === "blocked" || args.status === "failed" ? "blocker" : "progress",
+        priority: args.status === "blocked" || args.status === "failed" || args.status === "done" ? "high" : "normal",
+        title: `[${wf.workflowId}/${args.task_id}] ${args.status ?? "updated"}`,
+        message: args.result_summary || args.progress_note || "Task updated while Hoshi Flow HTTP bridge offline.",
+        workflowId: wf.workflowId,
+        taskId: args.task_id,
+        files: args.files,
+      });
+      const fallback = { ok: true, mode: "offline_store", workflow: wf };
+      return {
+        content: [{ type: "text", text: JSON.stringify(fallback, null, 2) }],
+        structuredContent: fallback,
+      };
+    },
+  );
+
+  server.registerTool(
+    "dispatch_workflow_task",
+    {
+      title: "派發工作流任務",
+      description: "派發工作流任務至目標 Codex 會話／角色或 AGY 對話。",
+      inputSchema: {
+        workflow_id: z.string().min(1),
+        task_id: z.string().min(1),
+        target: z.string().optional(),
+        instructions: z.string().optional(),
+        model: z.string().optional(),
+        effort: EFFORT_ENUM.optional(),
+        sandbox: SANDBOX_ENUM.optional(),
+        force: z.boolean().optional(),
+        dispatched_by: z.string().optional(),
+        wait_seconds: z.number().min(0).max(300).optional(),
+      },
+    },
+    async (args) => {
+      const live = await forwardToLiveBridge(store, "dispatch_workflow_task", args, 30_000);
+      if (live.forwarded) {
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ...live.result, mode: "live_http" }, null, 2) }],
+          structuredContent: { ...live.result, mode: "live_http" },
+        };
+      }
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: `Hoshi Flow 目前離線（${live.reason}），無法即時派發工作流任務。請確認 Antigravity 的 Hoshi Flow 正在執行。`,
+          },
+        ],
       };
     },
   );

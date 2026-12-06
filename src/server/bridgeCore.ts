@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import {
   CodexSessionManager,
   type CodexAskInput,
@@ -13,8 +15,9 @@ import {
   readAgyConversationTranscript,
   resolveAgyConversationId,
   triggerAgyConversation,
+  type TriggerAgyConversationResult,
 } from "../shared/agyConversations.js";
-import { getRoleLabel, normalizeModelAlias, ROLE_PRESETS } from "../shared/roles.js";
+import { getRoleLabel, isSessionRole, normalizeModelAlias, ROLE_PRESETS } from "../shared/roles.js";
 import type {
   AgyConversationMeta,
   BridgeMessage,
@@ -22,6 +25,8 @@ import type {
   CodexModelSummary,
   DashboardSnapshot,
   HandoffAction,
+  PeerMessage,
+  PeerMessageKind,
   PendingRequest,
   ReasoningEffort,
   RoleDefaultOverride,
@@ -33,6 +38,11 @@ import type {
   SessionRole,
   SessionTranscriptTurn,
   UiLocale,
+  WorkflowRun,
+  WorkflowStatus,
+  WorkflowTask,
+  WorkflowTaskStatus,
+  WorkflowTemplate,
 } from "../shared/types.js";
 
 export interface BridgeCoreOptions {
@@ -64,25 +74,340 @@ export interface ConfigureModelDefaultsInput {
   roleSandbox?: SandboxMode | null;
 }
 
+export interface SendPeerMessageOptions {
+  fromSession?: string;
+  fromLabel?: string;
+  to: string;
+  title: string;
+  message: string;
+  kind?: PeerMessageKind;
+  priority?: "normal" | "high";
+  workflowId?: string;
+  taskId?: string;
+  files?: string[];
+  artifacts?: string[];
+  replyToId?: string;
+  requiresReply?: boolean;
+  deliverLive?: boolean;
+  cwd?: string;
+  model?: string;
+  effort?: ReasoningEffort;
+  sandbox?: SandboxMode;
+  waitSeconds?: number;
+}
+
+export interface SendPeerMessageResult {
+  ok: boolean;
+  message: PeerMessage;
+  delivery: "delivered_live" | "queued_for_agy" | "queued" | "broadcast_queued";
+  targetPeer: string;
+  sendResult?: SendMessageResult;
+  agyConversation?: TriggerAgyConversationResult;
+  deliveryHint?: string;
+}
+
+export interface GetPeerMessagesOptions {
+  sessionRef?: string;
+  workflowId?: string;
+  unreadOnly?: boolean;
+  sinceSeq?: number;
+  ackUpToSeq?: number;
+  waitSeconds?: number;
+  limit?: number;
+}
+
+export interface WorkflowTaskInput {
+  taskId?: string;
+  title: string;
+  description?: string;
+  stage?: string;
+  assignee?: string;
+  assigneePlatform?: SessionPlatform;
+  role?: SessionRole;
+  model?: string;
+  effort?: ReasoningEffort;
+  dependsOn?: string[];
+}
+
+export interface CreateWorkflowOptions {
+  title: string;
+  goal: string;
+  template?: WorkflowTemplate;
+  cwd?: string;
+  owner?: string;
+  participants?: string[];
+  tasks?: WorkflowTaskInput[];
+}
+
+export interface UpdateWorkflowTaskOptions {
+  workflowId: string;
+  taskId: string;
+  status?: WorkflowTaskStatus;
+  workflowStatus?: WorkflowStatus;
+  progressPct?: number;
+  progressNote?: string;
+  resultSummary?: string;
+  files?: string[];
+  artifacts?: string[];
+  assignee?: string;
+  role?: SessionRole;
+  model?: string;
+  effort?: ReasoningEffort;
+  updatedBy?: string;
+  addTask?: WorkflowTaskInput;
+}
+
+export interface DispatchWorkflowTaskOptions {
+  workflowId: string;
+  taskId: string;
+  target?: string;
+  instructions?: string;
+  model?: string;
+  effort?: ReasoningEffort;
+  sandbox?: SandboxMode;
+  force?: boolean;
+  dispatchedBy?: string;
+  waitSeconds?: number;
+}
+
+type ResolvedPeerAddress =
+  | { kind: "all"; canonical: "all"; label: string }
+  | { kind: "broadcast"; canonical: "broadcast"; label: string }
+  | { kind: "workflow"; canonical: string; workflowId: string; label: string }
+  | { kind: "new_agy"; canonical: "new:agy"; platform: "agy"; label: string }
+  | { kind: "new_codex"; canonical: "new:codex"; platform: "codex"; label: string }
+  | { kind: "codex_role"; canonical: string; platform: "codex"; role: SessionRole; label: string }
+  | {
+      kind: "peer";
+      canonical: string;
+      platform: SessionPlatform;
+      sessionId: string;
+      role?: SessionRole;
+      label: string;
+    };
+
+export interface WorkflowComputedSummary {
+  progressPct: number;
+  readyTaskIds: string[];
+  completedTaskIds: string[];
+  blockedTaskIds: string[];
+  inProgressTaskIds: string[];
+}
+
 function truncateText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   return `${text.slice(0, maxChars)}…`;
 }
 
+function mergeUniqueStrings(existing?: string[], incoming?: string[]): string[] | undefined {
+  const merged = Array.from(
+    new Set([...(existing ?? []), ...(incoming ?? [])].map((s) => s.trim()).filter(Boolean)),
+  );
+  return merged.length > 0 ? merged : undefined;
+}
+
+function isTaskReady(task: WorkflowTask, taskMap: Map<string, WorkflowTask>): boolean {
+  if (task.status !== "pending") return false;
+  const deps = task.dependsOn ?? [];
+  for (const depId of deps) {
+    const dep = taskMap.get(depId);
+    if (!dep || dep.status !== "done") return false;
+  }
+  return true;
+}
+
+export function computeWorkflowSummary(wf: WorkflowRun): WorkflowComputedSummary {
+  const taskMap = new Map<string, WorkflowTask>(wf.tasks.map((t) => [t.taskId, t]));
+  const completedTaskIds: string[] = [];
+  const blockedTaskIds: string[] = [];
+  const inProgressTaskIds: string[] = [];
+  const readyTaskIds: string[] = [];
+
+  let progressTotal = 0;
+  for (const task of wf.tasks) {
+    if (task.status === "done") {
+      completedTaskIds.push(task.taskId);
+      progressTotal += 100;
+    } else if (task.status === "blocked" || task.status === "failed") {
+      blockedTaskIds.push(task.taskId);
+      progressTotal += Math.max(0, Math.min(95, task.progressPct ?? 0));
+    } else if (task.status === "in_progress" || task.status === "in_review") {
+      inProgressTaskIds.push(task.taskId);
+      progressTotal += Math.max(
+        task.status === "in_review" ? 80 : 10,
+        Math.min(95, task.progressPct ?? (task.status === "in_review" ? 80 : 25)),
+      );
+    } else if (isTaskReady(task, taskMap)) {
+      readyTaskIds.push(task.taskId);
+    }
+  }
+
+  const progressPct = wf.tasks.length > 0 ? Math.round(progressTotal / wf.tasks.length) : 0;
+  return {
+    progressPct,
+    readyTaskIds,
+    completedTaskIds,
+    blockedTaskIds,
+    inProgressTaskIds,
+  };
+}
+
+function buildTemplateTasks(template: WorkflowTemplate, owner?: string): WorkflowTaskInput[] {
+  switch (template) {
+    case "feature_dev":
+      return [
+        {
+          taskId: "plan",
+          title: "Plan & Architecture",
+          description: "Define implementation plan, interfaces, and acceptance criteria.",
+          stage: "plan",
+          assignee: owner,
+          assigneePlatform: "agy",
+        },
+        {
+          taskId: "implement",
+          title: "Core Implementation",
+          description: "Implement the planned changes cleanly with unit tests.",
+          stage: "dev",
+          assigneePlatform: "codex",
+          role: "dev",
+          dependsOn: ["plan"],
+        },
+        {
+          taskId: "review",
+          title: "Independent Code Review",
+          description: "Audit correctness, edge cases, security, and regressions in read-only mode.",
+          stage: "review",
+          assigneePlatform: "codex",
+          role: "review",
+          dependsOn: ["implement"],
+        },
+        {
+          taskId: "test",
+          title: "Verification & Test Suite",
+          description: "Run typechecks, unit/integration tests, and validate edge cases.",
+          stage: "test",
+          assigneePlatform: "codex",
+          role: "test",
+          dependsOn: ["implement"],
+        },
+        {
+          taskId: "finalize",
+          title: "Integration & Final Report",
+          description: "Synthesize review/test results and deliver final summary.",
+          stage: "release",
+          assignee: owner,
+          assigneePlatform: "agy",
+          dependsOn: ["review", "test"],
+        },
+      ];
+    case "bugfix":
+      return [
+        {
+          taskId: "reproduce",
+          title: "Reproduce & Root Cause Analysis",
+          description: "Create a reliable reproduction and identify the root cause.",
+          stage: "triage",
+          assigneePlatform: "codex",
+          role: "test",
+        },
+        {
+          taskId: "fix",
+          title: "Implement Fix",
+          description: "Apply the minimal targeted fix and add regression tests.",
+          stage: "dev",
+          assigneePlatform: "codex",
+          role: "dev",
+          dependsOn: ["reproduce"],
+        },
+        {
+          taskId: "verify",
+          title: "Independent Review & Verification",
+          description: "Verify the fix resolves the issue without regressions.",
+          stage: "review",
+          assigneePlatform: "codex",
+          role: "review",
+          dependsOn: ["fix"],
+        },
+      ];
+    case "parallel_review":
+      return [
+        {
+          taskId: "correctness",
+          title: "Correctness & Logic Audit",
+          description: "Review architecture, data invariants, error handling, and edge cases.",
+          stage: "review",
+          assigneePlatform: "codex",
+          role: "review",
+        },
+        {
+          taskId: "security",
+          title: "Security & Privacy Audit",
+          description: "Audit permissions, input validation, secret leakage, and boundary safety.",
+          stage: "review",
+          assigneePlatform: "codex",
+          role: "review",
+        },
+        {
+          taskId: "tests",
+          title: "Test Coverage & Execution",
+          description: "Execute test suites and verify critical paths.",
+          stage: "test",
+          assigneePlatform: "codex",
+          role: "test",
+        },
+        {
+          taskId: "synthesize",
+          title: "Consolidate Audit Findings",
+          description: "Merge findings across reviewers and prioritize action items.",
+          stage: "summary",
+          assignee: owner,
+          assigneePlatform: "agy",
+          dependsOn: ["correctness", "security", "tests"],
+        },
+      ];
+    case "custom":
+    default:
+      return [
+        {
+          taskId: "t1",
+          title: "Primary Task",
+          description: "Execute primary workflow objective.",
+          stage: "work",
+          assignee: owner,
+        },
+      ];
+  }
+}
+
 export class BridgeCore {
   public readonly manager: CodexSessionManager;
   private readonly options: BridgeCoreOptions;
+  private readonly peerEvents = new EventEmitter();
   private cachedModels: CodexModelSummary[] = [];
 
   constructor(manager: CodexSessionManager, options: BridgeCoreOptions = {}) {
     this.manager = manager;
     this.options = options;
+    this.peerEvents.setMaxListeners(100);
 
-    // Bind dynamicTools delegate so Codex threads use the exact same cross-session logic.
+    // Bind dynamicTools delegate so Codex threads use the exact same cross-session & workflow logic.
     this.manager.setDynamicBridgeDelegate({
       getSessionContext: (sessionRef, turnLimit) => this.getSessionContext(sessionRef, turnLimit),
       listAgyConversations: (opts) => this.listAgyConversations(opts),
       handoffSession: (opts) => this.handoffSession(opts),
+      sendPeerMessage: (opts) =>
+        this.sendPeerMessage(opts as unknown as SendPeerMessageOptions),
+      getPeerMessages: (opts) =>
+        this.getPeerMessages(opts as unknown as GetPeerMessagesOptions),
+      createWorkflow: (opts) =>
+        this.createWorkflow(opts as unknown as CreateWorkflowOptions),
+      getWorkflow: async (opts) =>
+        this.getWorkflow(opts as { workflowId?: string; includeArchived?: boolean }),
+      updateWorkflowTask: (opts) =>
+        this.updateWorkflowTask(opts as unknown as UpdateWorkflowTaskOptions),
+      dispatchWorkflowTask: (opts) =>
+        this.dispatchWorkflowTask(opts as unknown as DispatchWorkflowTaskOptions),
     });
   }
 
@@ -166,6 +491,1146 @@ export class BridgeCore {
     throw new Error(`Session "${raw}" was not found in Codex threads or AGY conversations.`);
   }
 
+  private findRegisteredPeerByPrefix(
+    cleaned: string,
+    platformFilter?: SessionPlatform,
+  ): { platform: SessionPlatform; sessionId: string; peerId: string; title?: string; role?: SessionRole } | null {
+    const lower = cleaned.toLowerCase();
+    const peers = this.manager.store.listPeers();
+    const matches = peers.filter((p) => {
+      if (platformFilter && p.platform !== platformFilter) return false;
+      return (
+        p.peerId.toLowerCase() === lower ||
+        p.sessionId.toLowerCase() === lower ||
+        p.sessionId.toLowerCase().startsWith(lower)
+      );
+    });
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) {
+      const exact = matches.find(
+        (m) => m.peerId.toLowerCase() === lower || m.sessionId.toLowerCase() === lower,
+      );
+      if (exact) return exact;
+      throw new Error(
+        `Peer reference "${cleaned}" is ambiguous (${matches.slice(0, 4).map((m) => m.peerId).join(", ")}).`,
+      );
+    }
+    return null;
+  }
+
+  public async resolvePeerAddress(
+    ref: string,
+    opts: { allowUnseenExplicit?: boolean; allowAll?: boolean } = {},
+  ): Promise<ResolvedPeerAddress> {
+    const raw = ref.trim();
+    if (!raw) {
+      throw new Error("Target peer address cannot be empty.");
+    }
+    const lower = raw.toLowerCase();
+
+    if (lower === "all" && opts.allowAll) {
+      return { kind: "all", canonical: "all", label: "All" };
+    }
+    if (lower === "broadcast") {
+      return { kind: "broadcast", canonical: "broadcast", label: "Broadcast" };
+    }
+    if (lower === "new:agy") {
+      return { kind: "new_agy", canonical: "new:agy", platform: "agy", label: "New AGY" };
+    }
+    if (lower === "new:codex") {
+      return { kind: "new_codex", canonical: "new:codex", platform: "codex", label: "New Codex" };
+    }
+    if (/^workflow:/i.test(raw)) {
+      const wfId = raw.slice("workflow:".length).trim();
+      if (!wfId) throw new Error("Workflow address must include a workflow ID (workflow:<id>).");
+      const wf = this.manager.store.getWorkflow(wfId);
+      return {
+        kind: "workflow",
+        canonical: `workflow:${wfId}`,
+        workflowId: wfId,
+        label: wf ? `Workflow: ${wf.title}` : `workflow:${wfId}`,
+      };
+    }
+
+    // Bare wf_<id> matching an existing workflow
+    if (lower.startsWith("wf_")) {
+      const wf = this.manager.store.getWorkflow(raw);
+      if (wf) {
+        return {
+          kind: "workflow",
+          canonical: `workflow:${wf.workflowId}`,
+          workflowId: wf.workflowId,
+          label: `Workflow: ${wf.title}`,
+        };
+      }
+    }
+
+    // Role shortcut: dev / review / test
+    if (isSessionRole(lower)) {
+      const boundId = this.manager.store.getRoleBinding(lower);
+      if (boundId) {
+        return {
+          kind: "peer",
+          canonical: `codex:${boundId}`,
+          platform: "codex",
+          sessionId: boundId,
+          role: lower,
+          label: `Codex ${getRoleLabel(lower)} (${boundId.slice(0, 8)})`,
+        };
+      }
+      return {
+        kind: "codex_role",
+        canonical: `role:${lower}`,
+        platform: "codex",
+        role: lower,
+        label: `Codex ${getRoleLabel(lower)}`,
+      };
+    }
+
+    // Explicit agy:<id or prefix>
+    if (/^agy:/i.test(raw)) {
+      const suffix = raw.slice(4).trim();
+      if (!suffix) throw new Error("AGY peer address must include a conversation ID or prefix.");
+      const diskId = resolveAgyConversationId(raw, this.env);
+      if (diskId) {
+        const peer = this.manager.store.readState().peers[`agy:${diskId}`];
+        return {
+          kind: "peer",
+          canonical: `agy:${diskId}`,
+          platform: "agy",
+          sessionId: diskId,
+          label: peer?.title ? `AGY: ${peer.title}` : `agy:${diskId.slice(0, 8)}`,
+        };
+      }
+      const reg = this.findRegisteredPeerByPrefix(suffix, "agy");
+      if (reg) {
+        return {
+          kind: "peer",
+          canonical: reg.peerId,
+          platform: "agy",
+          sessionId: reg.sessionId,
+          label: reg.title ? `AGY: ${reg.title}` : `agy:${reg.sessionId.slice(0, 8)}`,
+        };
+      }
+      if (opts.allowUnseenExplicit !== false && suffix.length >= 4) {
+        return {
+          kind: "peer",
+          canonical: `agy:${suffix}`,
+          platform: "agy",
+          sessionId: suffix,
+          label: `agy:${suffix.slice(0, 8)}`,
+        };
+      }
+      throw new Error(`AGY conversation "${raw}" not found.`);
+    }
+
+    // Explicit codex:<id or prefix>
+    if (/^codex:/i.test(raw)) {
+      const suffix = raw.slice(6).trim();
+      if (!suffix) throw new Error("Codex peer address must include a session ID or prefix.");
+      try {
+        const codex = await this.manager.resolveCodexThreadRef(raw);
+        const role = this.manager.store.getSessionRole(codex.threadId);
+        return {
+          kind: "peer",
+          canonical: `codex:${codex.threadId}`,
+          platform: "codex",
+          sessionId: codex.threadId,
+          role,
+          label: role
+            ? `Codex ${getRoleLabel(role)} (${codex.threadId.slice(0, 8)})`
+            : `codex:${codex.threadId.slice(0, 8)}`,
+        };
+      } catch (err) {
+        if (err instanceof Error && /ambiguous/i.test(err.message)) throw err;
+      }
+      const reg = this.findRegisteredPeerByPrefix(suffix, "codex");
+      if (reg) {
+        return {
+          kind: "peer",
+          canonical: reg.peerId,
+          platform: "codex",
+          sessionId: reg.sessionId,
+          role: reg.role,
+          label: reg.title ? `Codex: ${reg.title}` : `codex:${reg.sessionId.slice(0, 8)}`,
+        };
+      }
+      if (opts.allowUnseenExplicit !== false && suffix.length >= 4) {
+        return {
+          kind: "peer",
+          canonical: `codex:${suffix}`,
+          platform: "codex",
+          sessionId: suffix,
+          label: `codex:${suffix.slice(0, 8)}`,
+        };
+      }
+      throw new Error(`Codex session "${raw}" not found.`);
+    }
+
+    // Bare ID or prefix: check live sessions + AGY transcripts, then registered peers.
+    try {
+      const resolved = await this.resolveAnySessionRef(raw);
+      const role =
+        resolved.platform === "codex" ? this.manager.store.getSessionRole(resolved.id) : undefined;
+      return {
+        kind: "peer",
+        canonical: `${resolved.platform}:${resolved.id}`,
+        platform: resolved.platform,
+        sessionId: resolved.id,
+        role,
+        label: `${resolved.platform}:${resolved.id.slice(0, 8)}`,
+      };
+    } catch (err) {
+      if (err instanceof Error && /ambiguous|matches both/i.test(err.message)) {
+        throw err;
+      }
+    }
+
+    const reg = this.findRegisteredPeerByPrefix(raw);
+    if (reg) {
+      return {
+        kind: "peer",
+        canonical: reg.peerId,
+        platform: reg.platform,
+        sessionId: reg.sessionId,
+        role: reg.role,
+        label: reg.title ? `${reg.platform.toUpperCase()}: ${reg.title}` : `${reg.platform}:${reg.sessionId.slice(0, 8)}`,
+      };
+    }
+
+    throw new Error(
+      `Peer target "${raw}" not found. Use agy:<id>, codex:<id>, dev/review/test, workflow:<id>, broadcast, new:agy, or new:codex.`,
+    );
+  }
+
+  private async normalizeOptionalPeerId(ref?: string): Promise<string | undefined> {
+    const trimmed = ref?.trim();
+    if (!trimmed) return undefined;
+    if (trimmed === "orchestrator" || trimmed === "ui" || trimmed === "system") {
+      return trimmed;
+    }
+    try {
+      const resolved = await this.resolvePeerAddress(trimmed, { allowUnseenExplicit: true });
+      if (resolved.kind === "peer") {
+        this.manager.store.upsertPeer({
+          peerId: resolved.canonical,
+          platform: resolved.platform,
+          sessionId: resolved.sessionId,
+          shortId: resolved.sessionId.slice(0, 8),
+          role: resolved.role,
+        });
+        return resolved.canonical;
+      }
+      return resolved.canonical;
+    } catch {
+      return trimmed;
+    }
+  }
+
+  private buildPeerEnvelopePrompt(input: {
+    from: string;
+    fromLabel?: string;
+    kind: PeerMessageKind;
+    priority: "normal" | "high";
+    title: string;
+    message: string;
+    workflowId?: string;
+    taskId?: string;
+    files?: string[];
+    artifacts?: string[];
+    replyToId?: string;
+    requiresReply?: boolean;
+  }): string {
+    const lines = [
+      `【Hoshi Flow Peer ${input.kind.toUpperCase()}${input.priority === "high" ? " / HIGH" : ""}】`,
+      `From: ${input.from}${input.fromLabel ? ` (${input.fromLabel})` : ""}`,
+      input.workflowId ? `Workflow: ${input.workflowId}${input.taskId ? ` / Task: ${input.taskId}` : ""}` : "",
+      `Title: ${input.title}`,
+      input.files?.length ? `Files: ${input.files.join(", ")}` : "",
+      input.artifacts?.length ? `Artifacts: ${input.artifacts.join(", ")}` : "",
+      input.replyToId ? `Reply-To: ${input.replyToId}` : "",
+      "",
+      input.message,
+      "",
+      "--- Hoshi Flow Callback ---",
+      input.workflowId && input.taskId
+        ? `- Update task status/progress via update_workflow_task(workflow_id="${input.workflowId}", task_id="${input.taskId}", status="in_progress"|"in_review"|"done"|"blocked", result_summary="...", files=[...]).`
+        : "",
+      `- Send messages or replies back to sender via send_peer_message(to="${input.from}", title="...", message="...", kind="reply"|"progress"${input.workflowId ? `, workflow_id="${input.workflowId}"` : ""}${input.taskId ? `, task_id="${input.taskId}"` : ""}).`,
+    ];
+    return lines.filter((line, idx) => line !== "" || idx >= 5).join("\n");
+  }
+
+  public async sendPeerMessage(opts: SendPeerMessageOptions): Promise<SendPeerMessageResult> {
+    const title = opts.title?.trim();
+    const body = opts.message?.trim();
+    if (!title || !body) {
+      throw new Error("Both title and message are required for send_peer_message.");
+    }
+
+    const kind: PeerMessageKind = opts.kind ?? "message";
+    const priority: "normal" | "high" =
+      opts.priority ?? (kind === "blocker" || kind === "task" ? "high" : "normal");
+
+    const fromCanonical =
+      (await this.normalizeOptionalPeerId(opts.fromSession)) ??
+      (this.env.ANTIGRAVITY_CONVERSATION_ID?.trim()
+        ? `agy:${this.env.ANTIGRAVITY_CONVERSATION_ID.trim()}`
+        : "orchestrator");
+
+    const resolvedTarget = await this.resolvePeerAddress(opts.to, { allowUnseenExplicit: true });
+    const workflowId =
+      opts.workflowId?.trim() ||
+      (resolvedTarget.kind === "workflow" ? resolvedTarget.workflowId : undefined);
+
+    const envelopeText = this.buildPeerEnvelopePrompt({
+      from: fromCanonical,
+      fromLabel: opts.fromLabel,
+      kind,
+      priority,
+      title,
+      message: body,
+      workflowId,
+      taskId: opts.taskId,
+      files: opts.files,
+      artifacts: opts.artifacts,
+      replyToId: opts.replyToId,
+      requiresReply: opts.requiresReply,
+    });
+
+    const addWorkflowParticipant = (peerId?: string) => {
+      if (!workflowId || !peerId) return;
+      if (!peerId.startsWith("agy:") && !peerId.startsWith("codex:")) return;
+      const existingWf = this.manager.store.getWorkflow(workflowId);
+      if (!existingWf) return;
+      if (!existingWf.participants.includes(peerId)) {
+        this.manager.store.mutateWorkflow(workflowId, (wf) => {
+          if (!wf.participants.includes(peerId)) {
+            wf.participants.push(peerId);
+          }
+        });
+      }
+    };
+    addWorkflowParticipant(fromCanonical);
+
+    // 1. Target is Codex (existing peer, role slot, or new:codex)
+    if (
+      resolvedTarget.kind === "new_codex" ||
+      resolvedTarget.kind === "codex_role" ||
+      (resolvedTarget.kind === "peer" && resolvedTarget.platform === "codex")
+    ) {
+      const shouldDeliverLive = opts.deliverLive !== false;
+      if (shouldDeliverLive) {
+        const sendResult = await this.manager.sendMessage({
+          sessionId: resolvedTarget.kind === "peer" ? resolvedTarget.sessionId : undefined,
+          role:
+            resolvedTarget.kind === "codex_role"
+              ? resolvedTarget.role
+              : resolvedTarget.kind === "peer"
+                ? resolvedTarget.role
+                : undefined,
+          mode: resolvedTarget.kind === "new_codex" ? "start" : "auto",
+          message: envelopeText,
+          cwd: opts.cwd,
+          model: opts.model,
+          effort: opts.effort,
+          sandbox: opts.sandbox,
+          name: resolvedTarget.kind === "new_codex" ? truncateText(title, 60) : undefined,
+          handoffFrom: fromCanonical,
+          waitSeconds: opts.waitSeconds ?? 0,
+        });
+
+        const canonicalTo = `codex:${sendResult.sessionId}`;
+        this.manager.store.upsertPeer({
+          peerId: canonicalTo,
+          platform: "codex",
+          sessionId: sendResult.sessionId,
+          shortId: sendResult.sessionId.slice(0, 8),
+          role: sendResult.role,
+          cwd: opts.cwd,
+          workflowIds: workflowId ? [workflowId] : undefined,
+        });
+        addWorkflowParticipant(canonicalTo);
+
+        const peerMsg = this.manager.store.appendPeerMessage({
+          from: fromCanonical,
+          fromLabel: opts.fromLabel,
+          to: canonicalTo,
+          toLabel: resolvedTarget.label,
+          kind,
+          priority,
+          title,
+          message: body,
+          workflowId,
+          taskId: opts.taskId,
+          files: opts.files,
+          artifacts: opts.artifacts,
+          replyToId: opts.replyToId,
+          requiresReply: opts.requiresReply,
+          deliveryStatus: "delivered_live",
+          deliveredTo: [canonicalTo],
+        });
+        this.peerEvents.emit("message", peerMsg);
+        return {
+          ok: true,
+          message: peerMsg,
+          delivery: "delivered_live",
+          targetPeer: canonicalTo,
+          sendResult,
+        };
+      }
+
+      const canonicalTo = resolvedTarget.canonical;
+      if (resolvedTarget.kind === "peer") {
+        this.manager.store.upsertPeer({
+          peerId: canonicalTo,
+          platform: "codex",
+          sessionId: resolvedTarget.sessionId,
+          shortId: resolvedTarget.sessionId.slice(0, 8),
+          role: resolvedTarget.role,
+          workflowIds: workflowId ? [workflowId] : undefined,
+        });
+        addWorkflowParticipant(canonicalTo);
+      }
+      const peerMsg = this.manager.store.appendPeerMessage({
+        from: fromCanonical,
+        fromLabel: opts.fromLabel,
+        to: canonicalTo,
+        toLabel: resolvedTarget.label,
+        kind,
+        priority,
+        title,
+        message: body,
+        workflowId,
+        taskId: opts.taskId,
+        files: opts.files,
+        artifacts: opts.artifacts,
+        replyToId: opts.replyToId,
+        requiresReply: opts.requiresReply,
+        deliveryStatus: "queued",
+      });
+      this.peerEvents.emit("message", peerMsg);
+      return {
+        ok: true,
+        message: peerMsg,
+        delivery: "queued",
+        targetPeer: canonicalTo,
+      };
+    }
+
+    // 2. Target is new:agy (spawn a new Antigravity conversation)
+    if (resolvedTarget.kind === "new_agy") {
+      const agyConversation = await triggerAgyConversation(
+        {
+          title: `[Hoshi Flow] ${title}`,
+          promptText: envelopeText,
+          tags: ["hoshi-flow", kind, ...(workflowId ? [workflowId] : [])],
+          model: opts.model,
+        },
+        this.env,
+      );
+
+      const canonicalTo =
+        agyConversation.created && agyConversation.conversationId
+          ? `agy:${agyConversation.conversationId}`
+          : "new:agy";
+
+      if (agyConversation.created && agyConversation.conversationId) {
+        this.manager.store.upsertPeer({
+          peerId: canonicalTo,
+          platform: "agy",
+          sessionId: agyConversation.conversationId,
+          shortId: agyConversation.conversationId.slice(0, 8),
+          title,
+          cwd: opts.cwd,
+          workflowIds: workflowId ? [workflowId] : undefined,
+        });
+        addWorkflowParticipant(canonicalTo);
+      }
+
+      const peerMsg = this.manager.store.appendPeerMessage({
+        from: fromCanonical,
+        fromLabel: opts.fromLabel,
+        to: canonicalTo,
+        toLabel: agyConversation.created ? `AGY: ${title}` : "New AGY (pending spawn)",
+        kind,
+        priority,
+        title,
+        message: body,
+        workflowId,
+        taskId: opts.taskId,
+        files: opts.files,
+        artifacts: opts.artifacts,
+        replyToId: opts.replyToId,
+        requiresReply: opts.requiresReply,
+        deliveryStatus: agyConversation.created ? "delivered_live" : "queued",
+        deliveredTo: agyConversation.created ? [canonicalTo] : undefined,
+      });
+      this.peerEvents.emit("message", peerMsg);
+
+      return {
+        ok: true,
+        message: peerMsg,
+        delivery: agyConversation.created ? "delivered_live" : "queued_for_agy",
+        targetPeer: canonicalTo,
+        agyConversation,
+        deliveryHint: agyConversation.created
+          ? `Spawned new AGY conversation ${canonicalTo}.`
+          : "LS CSRF token is not present in the MCP server env. Use the returned agyConversation.launchPayload via ConversationService/CreateConversation if you want to spawn a new AGY conversation from shell, or address an existing agy:<id> conversation.",
+      };
+    }
+
+    // 3. Target is an existing AGY conversation (same-origin AGY <-> AGY or Codex -> AGY)
+    if (resolvedTarget.kind === "peer" && resolvedTarget.platform === "agy") {
+      this.manager.store.upsertPeer({
+        peerId: resolvedTarget.canonical,
+        platform: "agy",
+        sessionId: resolvedTarget.sessionId,
+        shortId: resolvedTarget.sessionId.slice(0, 8),
+        workflowIds: workflowId ? [workflowId] : undefined,
+      });
+      addWorkflowParticipant(resolvedTarget.canonical);
+
+      const peerMsg = this.manager.store.appendPeerMessage({
+        from: fromCanonical,
+        fromLabel: opts.fromLabel,
+        to: resolvedTarget.canonical,
+        toLabel: resolvedTarget.label,
+        kind,
+        priority,
+        title,
+        message: body,
+        workflowId,
+        taskId: opts.taskId,
+        files: opts.files,
+        artifacts: opts.artifacts,
+        replyToId: opts.replyToId,
+        requiresReply: opts.requiresReply,
+        deliveryStatus: "queued",
+      });
+      this.peerEvents.emit("message", peerMsg);
+
+      return {
+        ok: true,
+        message: peerMsg,
+        delivery: "queued_for_agy",
+        targetPeer: resolvedTarget.canonical,
+        deliveryHint:
+          "Queued for target AGY conversation. Auto-delivered via Hoshi Flow AGY lifecycle hooks (SessionStart / PreInvocation / Stop) or readable anytime via get_peer_messages / Hoshi Flow UI.",
+      };
+    }
+
+    // 4. Target is workflow:<wfId> or broadcast
+    const peerMsg = this.manager.store.appendPeerMessage({
+      from: fromCanonical,
+      fromLabel: opts.fromLabel,
+      to: resolvedTarget.canonical,
+      toLabel: resolvedTarget.label,
+      kind,
+      priority,
+      title,
+      message: body,
+      workflowId,
+      taskId: opts.taskId,
+      files: opts.files,
+      artifacts: opts.artifacts,
+      replyToId: opts.replyToId,
+      requiresReply: opts.requiresReply,
+      deliveryStatus: "queued",
+    });
+    this.peerEvents.emit("message", peerMsg);
+    return {
+      ok: true,
+      message: peerMsg,
+      delivery: "broadcast_queued",
+      targetPeer: resolvedTarget.canonical,
+    };
+  }
+
+  public async getPeerMessages(opts: GetPeerMessagesOptions = {}): Promise<{
+    targetPeer: string;
+    messages: PeerMessage[];
+    lastSeq: number;
+    ackedCount: number;
+    unreadCount: number;
+    timedOutWait?: boolean;
+  }> {
+    let targetPeer = "all";
+    if (opts.sessionRef && opts.sessionRef.trim() && opts.sessionRef.trim().toLowerCase() !== "all") {
+      const resolved = await this.resolvePeerAddress(opts.sessionRef, {
+        allowUnseenExplicit: true,
+        allowAll: true,
+      });
+      targetPeer = resolved.canonical;
+      if (resolved.kind === "peer") {
+        this.manager.store.upsertPeer({
+          peerId: resolved.canonical,
+          platform: resolved.platform,
+          sessionId: resolved.sessionId,
+          shortId: resolved.sessionId.slice(0, 8),
+          role: resolved.role,
+        });
+      }
+    }
+
+    let ackedCount = 0;
+    if (typeof opts.ackUpToSeq === "number") {
+      ackedCount = this.manager.store.markPeerMessagesRead(
+        opts.ackUpToSeq,
+        targetPeer === "all" ? undefined : targetPeer,
+      );
+    }
+
+    const query = () =>
+      this.manager.store.listPeerMessages({
+        targetPeer,
+        workflowId: opts.workflowId,
+        unreadOnly: opts.unreadOnly,
+        sinceSeq: opts.sinceSeq,
+        limit: opts.limit ?? 30,
+      });
+
+    let current = query();
+    let timedOutWait = false;
+
+    const waitSec = Math.max(0, Math.min(opts.waitSeconds ?? 0, 120));
+    if (current.messages.length === 0 && waitSec > 0) {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = (timedOut: boolean) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeout);
+          clearInterval(poll);
+          this.peerEvents.off("message", onMessage);
+          timedOutWait = timedOut;
+          resolve();
+        };
+
+        const check = () => {
+          const next = query();
+          if (next.messages.length > 0) {
+            current = next;
+            finish(false);
+          }
+        };
+
+        const onMessage = () => check();
+        this.peerEvents.on("message", onMessage);
+
+        // Cross-process poll (for messages written by AGY hooks or Codex stdio fallback).
+        const poll = setInterval(check, 350);
+        poll.unref();
+
+        const timeout = setTimeout(() => {
+          current = query();
+          finish(current.messages.length === 0);
+        }, waitSec * 1000);
+        timeout.unref();
+      });
+    }
+
+    const unreadCount = this.manager.store.listPeerMessages({
+      targetPeer,
+      workflowId: opts.workflowId,
+      unreadOnly: true,
+      limit: 200,
+    }).messages.length;
+
+    return {
+      targetPeer,
+      messages: current.messages,
+      lastSeq: current.lastSeq,
+      ackedCount,
+      unreadCount,
+      timedOutWait,
+    };
+  }
+
+  public async createWorkflow(opts: CreateWorkflowOptions): Promise<
+    {
+      ok: boolean;
+      workflow: WorkflowRun;
+    } & WorkflowComputedSummary
+  > {
+    const title = opts.title?.trim();
+    const goal = opts.goal?.trim();
+    if (!title || !goal) {
+      throw new Error("Both title and goal are required to create a workflow.");
+    }
+
+    const now = new Date().toISOString();
+    const workflowId = `wf_${crypto.randomBytes(4).toString("hex")}`;
+    const owner = await this.normalizeOptionalPeerId(
+      opts.owner ?? (this.env.ANTIGRAVITY_CONVERSATION_ID ? `agy:${this.env.ANTIGRAVITY_CONVERSATION_ID}` : undefined),
+    );
+
+    const template: WorkflowTemplate = opts.template ?? "custom";
+    const taskInputs =
+      opts.tasks && opts.tasks.length > 0 ? opts.tasks : buildTemplateTasks(template, owner);
+
+    const participantSet = new Set<string>();
+    if (owner && (owner.startsWith("agy:") || owner.startsWith("codex:"))) {
+      participantSet.add(owner);
+    }
+    for (const p of opts.participants ?? []) {
+      const normalized = await this.normalizeOptionalPeerId(p);
+      if (normalized && (normalized.startsWith("agy:") || normalized.startsWith("codex:"))) {
+        participantSet.add(normalized);
+      }
+    }
+
+    const tasks: WorkflowTask[] = [];
+    for (let i = 0; i < taskInputs.length; i += 1) {
+      const item = taskInputs[i];
+      const taskId = item.taskId?.trim() || `t${i + 1}`;
+      const normalizedAssignee = item.assignee
+        ? await this.normalizeOptionalPeerId(item.assignee)
+        : undefined;
+      if (
+        normalizedAssignee &&
+        (normalizedAssignee.startsWith("agy:") || normalizedAssignee.startsWith("codex:"))
+      ) {
+        participantSet.add(normalizedAssignee);
+      }
+      const inferredPlatform: SessionPlatform | undefined =
+        item.assigneePlatform ??
+        (normalizedAssignee?.startsWith("agy:")
+          ? "agy"
+          : normalizedAssignee?.startsWith("codex:") || item.role
+            ? "codex"
+            : undefined);
+
+      tasks.push({
+        taskId,
+        title: item.title?.trim() || taskId,
+        description: item.description?.trim() || undefined,
+        stage: item.stage?.trim() || undefined,
+        assignee: normalizedAssignee,
+        assigneePlatform: inferredPlatform,
+        role: item.role,
+        model: item.model ? normalizeModelAlias(item.model) ?? item.model : undefined,
+        effort: item.effort,
+        dependsOn: item.dependsOn?.length ? Array.from(new Set(item.dependsOn)) : undefined,
+        status: "pending",
+        progressPct: 0,
+        updatedAt: now,
+        updatedBy: owner,
+      });
+    }
+
+    const workflow: WorkflowRun = {
+      workflowId,
+      title,
+      goal,
+      cwd: opts.cwd?.trim() || undefined,
+      owner,
+      participants: Array.from(participantSet),
+      status: "active",
+      tasks,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.manager.store.saveWorkflow(workflow);
+
+    // Record workflow association on all registered participants.
+    for (const p of workflow.participants) {
+      const colonIdx = p.indexOf(":");
+      if (colonIdx > 0) {
+        const platform = p.slice(0, colonIdx) as SessionPlatform;
+        const sessionId = p.slice(colonIdx + 1);
+        if (platform === "agy" || platform === "codex") {
+          this.manager.store.upsertPeer({
+            peerId: p,
+            platform,
+            sessionId,
+            shortId: sessionId.slice(0, 8),
+            workflowIds: [workflowId],
+          });
+        }
+      }
+    }
+
+    const initMsg = this.manager.store.appendPeerMessage({
+      from: owner ?? "orchestrator",
+      to: `workflow:${workflowId}`,
+      toLabel: `Workflow: ${title}`,
+      kind: "sync",
+      priority: "normal",
+      title: `Workflow created: ${title}`,
+      message: `Goal: ${goal}\nTasks (${tasks.length}): ${tasks.map((t) => `${t.taskId}(${t.title})`).join(", ")}`,
+      workflowId,
+      deliveryStatus: "queued",
+    });
+    this.peerEvents.emit("message", initMsg);
+
+    return {
+      ok: true,
+      workflow,
+      ...computeWorkflowSummary(workflow),
+    };
+  }
+
+  public getWorkflow(opts: { workflowId?: string; includeArchived?: boolean } = {}): Record<string, unknown> {
+    if (!opts.workflowId?.trim()) {
+      const workflows = this.manager.store.listWorkflows(opts.includeArchived ?? false);
+      return {
+        workflows: workflows.map((wf) => ({
+          ...wf,
+          summary: computeWorkflowSummary(wf),
+        })),
+      };
+    }
+
+    const ref = opts.workflowId.trim().replace(/^workflow:/i, "");
+    let wf = this.manager.store.getWorkflow(ref);
+    if (!wf) {
+      const matches = this.manager.store
+        .listWorkflows(true)
+        .filter((w) => w.workflowId.toLowerCase().startsWith(ref.toLowerCase()));
+      if (matches.length === 1) wf = matches[0];
+    }
+    if (!wf) {
+      throw new Error(`Workflow "${opts.workflowId}" not found.`);
+    }
+
+    const { messages } = this.manager.store.listPeerMessages({
+      workflowId: wf.workflowId,
+      limit: 30,
+    });
+    return {
+      workflow: wf,
+      ...computeWorkflowSummary(wf),
+      recentMessages: messages,
+    };
+  }
+
+  public async updateWorkflowTask(opts: UpdateWorkflowTaskOptions): Promise<
+    {
+      ok: boolean;
+      workflow: WorkflowRun;
+      task?: WorkflowTask;
+      newlyUnblockedTaskIds: string[];
+      notifications: PeerMessage[];
+    } & WorkflowComputedSummary
+  > {
+    const wfId = opts.workflowId?.trim().replace(/^workflow:/i, "");
+    if (!wfId) throw new Error("workflow_id is required.");
+
+    const existingBefore = this.manager.store.getWorkflow(wfId);
+    if (!existingBefore) throw new Error(`Workflow "${wfId}" not found.`);
+
+    const readyBefore = new Set(computeWorkflowSummary(existingBefore).readyTaskIds);
+    const updatedBy =
+      (await this.normalizeOptionalPeerId(opts.updatedBy)) ??
+      (this.env.ANTIGRAVITY_CONVERSATION_ID
+        ? `agy:${this.env.ANTIGRAVITY_CONVERSATION_ID}`
+        : "orchestrator");
+    const normalizedAssignee = opts.assignee
+      ? await this.normalizeOptionalPeerId(opts.assignee)
+      : undefined;
+
+    let updatedTask: WorkflowTask | undefined;
+    const now = new Date().toISOString();
+
+    const workflow = this.manager.store.mutateWorkflow(wfId, (wf) => {
+      if (opts.workflowStatus) {
+        wf.status = opts.workflowStatus;
+      }
+
+      if (opts.addTask) {
+        const newId = opts.addTask.taskId?.trim() || opts.taskId?.trim() || `t${wf.tasks.length + 1}`;
+        const created: WorkflowTask = {
+          taskId: newId,
+          title: opts.addTask.title?.trim() || newId,
+          description: opts.addTask.description?.trim() || undefined,
+          stage: opts.addTask.stage?.trim() || undefined,
+          assignee: normalizedAssignee ?? opts.addTask.assignee,
+          assigneePlatform: opts.addTask.assigneePlatform,
+          role: opts.addTask.role ?? opts.role,
+          model: opts.addTask.model ? normalizeModelAlias(opts.addTask.model) ?? opts.addTask.model : undefined,
+          effort: opts.addTask.effort ?? opts.effort,
+          dependsOn: opts.addTask.dependsOn,
+          status: opts.status ?? "pending",
+          progressPct: opts.progressPct ?? 0,
+          progressNote: opts.progressNote,
+          files: opts.files,
+          artifacts: opts.artifacts,
+          resultSummary: opts.resultSummary,
+          updatedAt: now,
+          updatedBy,
+        };
+        wf.tasks.push(created);
+        updatedTask = { ...created };
+      } else if (opts.taskId?.trim()) {
+        const task = wf.tasks.find((t) => t.taskId === opts.taskId.trim());
+        if (!task) {
+          throw new Error(`Task "${opts.taskId}" not found in workflow "${wfId}".`);
+        }
+        if (opts.status) task.status = opts.status;
+        if (typeof opts.progressPct === "number") {
+          task.progressPct = Math.max(0, Math.min(100, Math.round(opts.progressPct)));
+        } else if (opts.status === "done") {
+          task.progressPct = 100;
+        } else if (opts.status === "in_review" && (task.progressPct ?? 0) < 80) {
+          task.progressPct = 80;
+        }
+        if (opts.progressNote !== undefined) task.progressNote = opts.progressNote;
+        if (opts.resultSummary !== undefined) task.resultSummary = opts.resultSummary;
+        if (opts.files?.length) task.files = mergeUniqueStrings(task.files, opts.files);
+        if (opts.artifacts?.length) task.artifacts = mergeUniqueStrings(task.artifacts, opts.artifacts);
+        if (normalizedAssignee) {
+          task.assignee = normalizedAssignee;
+          if (normalizedAssignee.startsWith("agy:")) task.assigneePlatform = "agy";
+          else if (normalizedAssignee.startsWith("codex:")) task.assigneePlatform = "codex";
+          if (
+            (normalizedAssignee.startsWith("agy:") || normalizedAssignee.startsWith("codex:")) &&
+            !wf.participants.includes(normalizedAssignee)
+          ) {
+            wf.participants.push(normalizedAssignee);
+          }
+        }
+        if (opts.role) task.role = opts.role;
+        if (opts.model) task.model = normalizeModelAlias(opts.model) ?? opts.model;
+        if (opts.effort) task.effort = opts.effort;
+        task.updatedAt = now;
+        task.updatedBy = updatedBy;
+        updatedTask = { ...task };
+      }
+
+      if (
+        (updatedBy.startsWith("agy:") || updatedBy.startsWith("codex:")) &&
+        !wf.participants.includes(updatedBy)
+      ) {
+        wf.participants.push(updatedBy);
+      }
+
+      // Auto-sync workflow status unless explicitly overridden.
+      if (!opts.workflowStatus && wf.tasks.length > 0) {
+        const allDone = wf.tasks.every((t) => t.status === "done");
+        if (allDone && wf.status === "active") {
+          wf.status = "completed";
+        } else if (!allDone && wf.status === "completed") {
+          wf.status = "active";
+        }
+      }
+
+      return { ...wf, tasks: wf.tasks.map((t) => ({ ...t })) };
+    });
+
+    const summaryAfter = computeWorkflowSummary(workflow);
+    const newlyUnblockedTaskIds = summaryAfter.readyTaskIds.filter((id) => !readyBefore.has(id));
+    const notifications: PeerMessage[] = [];
+
+    if (updatedTask) {
+      const isUrgent =
+        updatedTask.status === "blocked" ||
+        updatedTask.status === "failed" ||
+        updatedTask.status === "done" ||
+        updatedTask.status === "in_review";
+      const msgKind: PeerMessageKind =
+        updatedTask.status === "blocked" || updatedTask.status === "failed" ? "blocker" : "progress";
+
+      const detailLines = [
+        `Task: ${updatedTask.taskId} (${updatedTask.title}) -> ${updatedTask.status} (${updatedTask.progressPct ?? 0}%)`,
+        updatedTask.progressNote ? `Note: ${updatedTask.progressNote}` : "",
+        updatedTask.resultSummary ? `Summary: ${updatedTask.resultSummary}` : "",
+        updatedTask.files?.length ? `Files: ${updatedTask.files.join(", ")}` : "",
+        newlyUnblockedTaskIds.length > 0
+          ? `Newly unblocked tasks: ${newlyUnblockedTaskIds.join(", ")}`
+          : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      // 1. Broadcast sync to workflow channel
+      const wfMsg = this.manager.store.appendPeerMessage({
+        from: updatedBy,
+        to: `workflow:${workflow.workflowId}`,
+        toLabel: `Workflow: ${workflow.title}`,
+        kind: msgKind,
+        priority: isUrgent ? "high" : "normal",
+        title: `[${workflow.workflowId}/${updatedTask.taskId}] ${updatedTask.status}: ${updatedTask.title}`,
+        message: detailLines,
+        workflowId: workflow.workflowId,
+        taskId: updatedTask.taskId,
+        files: updatedTask.files,
+        artifacts: updatedTask.artifacts,
+        deliveryStatus: "queued",
+      });
+      this.peerEvents.emit("message", wfMsg);
+      notifications.push(wfMsg);
+
+      // 2. Direct alert to workflow owner when important state changes happen
+      if (isUrgent && workflow.owner && workflow.owner !== updatedBy) {
+        const ownerMsg = this.manager.store.appendPeerMessage({
+          from: updatedBy,
+          to: workflow.owner,
+          kind: msgKind,
+          priority: "high",
+          title: `[Workflow ${workflow.workflowId}] ${updatedTask.taskId} ${updatedTask.status}`,
+          message: detailLines,
+          workflowId: workflow.workflowId,
+          taskId: updatedTask.taskId,
+          files: updatedTask.files,
+          artifacts: updatedTask.artifacts,
+          deliveryStatus: "queued",
+        });
+        this.peerEvents.emit("message", ownerMsg);
+        notifications.push(ownerMsg);
+      }
+
+      // 3. Direct unblock notification to assignees of newly unblocked downstream tasks
+      for (const unblockedId of newlyUnblockedTaskIds) {
+        const nextTask = workflow.tasks.find((t) => t.taskId === unblockedId);
+        if (!nextTask?.assignee || nextTask.assignee === updatedBy) continue;
+        if (nextTask.assignee === workflow.owner && isUrgent) continue; // Avoid duplicate mail to owner
+        const unblockMsg = this.manager.store.appendPeerMessage({
+          from: updatedBy,
+          to: nextTask.assignee,
+          kind: "sync",
+          priority: "high",
+          title: `[Workflow ${workflow.workflowId}] Task "${nextTask.taskId}" is now ready`,
+          message: [
+            `Upstream task "${updatedTask.taskId}" completed.`,
+            `Your task "${nextTask.taskId}" (${nextTask.title}) is now unblocked and ready to start.`,
+            updatedTask.resultSummary ? `Upstream summary: ${updatedTask.resultSummary}` : "",
+            updatedTask.files?.length ? `Upstream files: ${updatedTask.files.join(", ")}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n"),
+          workflowId: workflow.workflowId,
+          taskId: nextTask.taskId,
+          files: updatedTask.files,
+          deliveryStatus: "queued",
+        });
+        this.peerEvents.emit("message", unblockMsg);
+        notifications.push(unblockMsg);
+      }
+    }
+
+    return {
+      ok: true,
+      workflow,
+      task: updatedTask,
+      newlyUnblockedTaskIds,
+      notifications,
+      ...summaryAfter,
+    };
+  }
+
+  public async dispatchWorkflowTask(opts: DispatchWorkflowTaskOptions): Promise<{
+    ok: boolean;
+    workflow: WorkflowRun;
+    task: WorkflowTask;
+    dispatchResult: SendPeerMessageResult;
+  }> {
+    const wfId = opts.workflowId?.trim().replace(/^workflow:/i, "");
+    const wf = this.manager.store.getWorkflow(wfId);
+    if (!wf) throw new Error(`Workflow "${opts.workflowId}" not found.`);
+
+    const task = wf.tasks.find((t) => t.taskId === opts.taskId?.trim());
+    if (!task) throw new Error(`Task "${opts.taskId}" not found in workflow "${wfId}".`);
+
+    const taskMap = new Map(wf.tasks.map((t) => [t.taskId, t]));
+    const incompleteDeps = (task.dependsOn ?? []).filter((depId) => {
+      const dep = taskMap.get(depId);
+      return !dep || dep.status !== "done";
+    });
+    if (incompleteDeps.length > 0 && !opts.force) {
+      throw new Error(
+        `Task "${task.taskId}" is waiting on incomplete dependencies: ${incompleteDeps.join(", ")}. Pass force: true to dispatch anyway.`,
+      );
+    }
+
+    const target =
+      opts.target?.trim() ||
+      task.assignee?.trim() ||
+      task.role ||
+      (task.assigneePlatform === "agy" ? "new:agy" : "dev");
+
+    const upstreamSummaries: string[] = [];
+    const upstreamFiles = new Set<string>();
+    for (const depId of task.dependsOn ?? []) {
+      const dep = taskMap.get(depId);
+      if (!dep) continue;
+      for (const f of dep.files ?? []) upstreamFiles.add(f);
+      upstreamSummaries.push(
+        `- [${dep.taskId}] ${dep.title} (${dep.status}): ${dep.resultSummary || dep.progressNote || "Completed."}`,
+      );
+    }
+
+    const briefLines = [
+      `Workflow: ${wf.title} (${wf.workflowId})`,
+      `Goal: ${wf.goal}`,
+      wf.cwd ? `Workspace: ${wf.cwd}` : "",
+      "",
+      `Assigned Task: [${task.taskId}] ${task.title}`,
+      task.stage ? `Stage: ${task.stage}` : "",
+      task.description ? `Description: ${task.description}` : "",
+      upstreamSummaries.length > 0 ? `\nUpstream Completed Tasks:\n${upstreamSummaries.join("\n")}` : "",
+      opts.instructions?.trim() ? `\nAdditional Instructions:\n${opts.instructions.trim()}` : "",
+    ];
+
+    const dispatchedBy =
+      opts.dispatchedBy ??
+      wf.owner ??
+      (this.env.ANTIGRAVITY_CONVERSATION_ID
+        ? `agy:${this.env.ANTIGRAVITY_CONVERSATION_ID}`
+        : "orchestrator");
+
+    const dispatchResult = await this.sendPeerMessage({
+      fromSession: dispatchedBy,
+      to: target,
+      title: `[${wf.workflowId}/${task.taskId}] ${task.title}`,
+      message: briefLines.filter(Boolean).join("\n"),
+      kind: "task",
+      priority: "high",
+      workflowId: wf.workflowId,
+      taskId: task.taskId,
+      files: upstreamFiles.size > 0 ? Array.from(upstreamFiles) : task.files,
+      cwd: wf.cwd,
+      model: opts.model ?? task.model,
+      effort: opts.effort ?? task.effort,
+      sandbox: opts.sandbox,
+      deliverLive: true,
+      waitSeconds: opts.waitSeconds ?? 0,
+    });
+
+    const now = new Date().toISOString();
+    let updatedTask!: WorkflowTask;
+    const updatedWorkflow = this.manager.store.mutateWorkflow(wf.workflowId, (draft) => {
+      const t = draft.tasks.find((item) => item.taskId === task.taskId)!;
+      if (t.status === "pending" || t.status === "blocked") {
+        t.status = "in_progress";
+        if ((t.progressPct ?? 0) < 10) t.progressPct = 10;
+      }
+      t.dispatchedSessionId = dispatchResult.targetPeer;
+      if (
+        dispatchResult.targetPeer.startsWith("agy:") ||
+        dispatchResult.targetPeer.startsWith("codex:")
+      ) {
+        t.assignee = dispatchResult.targetPeer;
+        t.assigneePlatform = dispatchResult.targetPeer.startsWith("agy:") ? "agy" : "codex";
+        if (!draft.participants.includes(dispatchResult.targetPeer)) {
+          draft.participants.push(dispatchResult.targetPeer);
+        }
+      }
+      t.updatedAt = now;
+      t.updatedBy = dispatchedBy;
+      updatedTask = { ...t };
+      return { ...draft, tasks: draft.tasks.map((item) => ({ ...item })) };
+    });
+
+    return {
+      ok: true,
+      workflow: updatedWorkflow,
+      task: updatedTask,
+      dispatchResult,
+    };
+  }
+
   public async getSessionContext(sessionRef: string, turnLimit = 6): Promise<SessionContextPacket> {
     const resolved = await this.resolveAnySessionRef(sessionRef);
     if (resolved.platform === "agy") {
@@ -244,7 +1709,7 @@ export class BridgeCore {
     model?: string;
     effort?: ReasoningEffort;
     sendResult?: SendMessageResult;
-    agyConversation?: { created: boolean; conversationId?: string; error?: string };
+    agyConversation?: TriggerAgyConversationResult;
     messageId?: string;
     handoffBrief: string;
   }> {
@@ -261,8 +1726,8 @@ export class BridgeCore {
       opts.instructions?.trim()
         ? `本次明確指示：\n${opts.instructions.trim()}`
         : opts.action === "review"
-          ? "請針對上述來源會話的實作與變更進行嚴格獨立審查（正確性、邊界條件、安全與回歸風險），完成後透過 notify_orchestrator 回報發現。"
-          : "請承接上述來源會話的上下文與未完成進度繼續處理，必要時透過 ask_orchestrator 與主控確認。",
+          ? "請針對上述來源會話的實作與變更進行嚴格獨立審查（正確性、邊界條件、安全與回歸風險），完成後透過 notify_orchestrator 或 send_peer_message 回報發現。"
+          : "請承接上述來源會話的上下文與未完成進度繼續處理，必要時透過 ask_orchestrator 或 send_peer_message 與主控確認。",
     ].join("\n");
 
     const inboxMsg = this.manager.store.appendMessage({
@@ -278,11 +1743,36 @@ export class BridgeCore {
     });
 
     if (targetPlatform === "agy") {
+      // If a specific target AGY conversation is provided, route through the Peer Bus.
+      if (opts.targetSession?.trim()) {
+        const peerResult = await this.sendPeerMessage({
+          fromSession: `${context.platform}:${context.sessionId}`,
+          to: opts.targetSession.trim().startsWith("agy:")
+            ? opts.targetSession.trim()
+            : `agy:${opts.targetSession.trim()}`,
+          title: `[${actionLabel}] ${context.title}`,
+          message: handoffBrief,
+          kind: "handoff",
+          priority: "high",
+          files: context.modifiedFiles.length > 0 ? context.modifiedFiles : undefined,
+        });
+        return {
+          ok: true,
+          action: opts.action,
+          sourcePlatform: context.platform,
+          sourceSessionId: context.sessionId,
+          targetPlatform: "agy",
+          targetSessionId: peerResult.targetPeer.replace(/^agy:/, ""),
+          messageId: peerResult.message.id,
+          handoffBrief,
+        };
+      }
+
       const agyConversation = await triggerAgyConversation(
         {
           title: `[${actionLabel}] ${context.title}`,
           promptText: handoffBrief,
-          tags: ["codex-bridge", opts.action],
+          tags: ["hoshi-flow", opts.action],
         },
         this.env,
       );
@@ -531,6 +2021,9 @@ export class BridgeCore {
       agyConversations,
       pendingRequests: this.manager.listPendingRequests(),
       inbox: state.inbox.slice(-60).reverse(),
+      peers: this.manager.store.listPeers(),
+      peerMessages: state.peerMessages.slice(-80).reverse(),
+      workflows: this.manager.store.listWorkflows(false),
       models: this.cachedModels,
       modelDefaultEfforts: state.modelDefaultEfforts,
       roleDefaults: state.roleDefaults,
