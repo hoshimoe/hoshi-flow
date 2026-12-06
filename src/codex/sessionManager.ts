@@ -1345,6 +1345,7 @@ export class CodexSessionManager extends EventEmitter {
   }
 
   public listPendingRequests(sessionId?: string): PendingRequest[] {
+    this.store.expireStalePendingQuestions();
     const map = new Map<string, PendingRequest>();
     for (const stored of this.store.listPendingQuestions(true)) {
       map.set(stored.requestId, stored);
@@ -1372,7 +1373,15 @@ export class CodexSessionManager extends EventEmitter {
     if (input.success !== undefined) resolution.success = input.success;
 
     const liveEntry = this.activePending.get(input.requestId);
-    const stored = this.store.updatePendingQuestion(input.requestId, "resolved", resolution);
+    const isCancelOnly =
+      !liveEntry &&
+      (input.decision === "cancel" || input.decision === "decline") &&
+      !input.reply;
+    const stored = this.store.updatePendingQuestion(
+      input.requestId,
+      isCancelOnly ? "timed_out" : "resolved",
+      isCancelOnly ? { ...resolution, dismissed: true } : resolution,
+    );
 
     if (!liveEntry && !stored) {
       return {
@@ -1384,18 +1393,20 @@ export class CodexSessionManager extends EventEmitter {
     }
 
     const reqMeta = liveEntry?.request ?? stored!;
-    this.store.appendMessage({
-      direction: "agy_to_codex",
-      source: "orchestrator",
-      fromSessionId: reqMeta.sessionId,
-      role: reqMeta.role,
-      kind: "reply",
-      title: `已回覆請求 ${input.requestId.slice(0, 12)}`,
-      message:
-        input.reply ??
-        (input.decision ? `核准決定：${input.decision}` : JSON.stringify(input.answers ?? resolution)),
-      requestId: input.requestId,
-    });
+    if (!isCancelOnly) {
+      this.store.appendMessage({
+        direction: "agy_to_codex",
+        source: "orchestrator",
+        fromSessionId: reqMeta.sessionId,
+        role: reqMeta.role,
+        kind: "reply",
+        title: `已回覆請求 ${input.requestId.slice(0, 12)}`,
+        message:
+          input.reply ??
+          (input.decision ? `核准決定：${input.decision}` : JSON.stringify(input.answers ?? resolution)),
+        requestId: input.requestId,
+      });
+    }
 
     if (liveEntry) {
       liveEntry.resolve(resolution);
@@ -1553,6 +1564,8 @@ export class CodexSessionManager extends EventEmitter {
     sessionId: string;
     archived: boolean;
     unboundRoles: SessionRole[];
+    dismissedPendingCount: number;
+    markedInboxReadCount: number;
   }> {
     const rawRef = this.resolveTargetSessionId(opts.sessionId, opts.role);
     if (!rawRef) {
@@ -1577,6 +1590,11 @@ export class CodexSessionManager extends EventEmitter {
 
     await this.client.threadArchive(threadId);
     const unboundRoles = this.store.unbindSessionFromAllRoles(threadId);
+    const dismissedPendingCount = this.store.dismissPendingQuestionsForSession(
+      threadId,
+      "session_archived",
+    );
+    const markedInboxReadCount = this.store.markSessionMessagesRead(threadId);
     this.liveSessions.delete(threadId);
     this.emit("update", { sessionId: threadId, archived: true });
 
@@ -1585,6 +1603,8 @@ export class CodexSessionManager extends EventEmitter {
       sessionId: threadId,
       archived: true,
       unboundRoles,
+      dismissedPendingCount,
+      markedInboxReadCount,
     };
   }
 
@@ -2058,6 +2078,15 @@ export class CodexSessionManager extends EventEmitter {
       sinceSeq: opts.sinceSeq,
       limit: 30,
     });
+
+    // Auto-acknowledge consumed Codex -> AGY inbox messages returned by get_reply
+    // so unreadInboxCount reflects genuinely unseen reports instead of accumulating indefinitely.
+    if (inboxMessages.length > 0 && (!live || live.turnStatus !== "inProgress")) {
+      const maxReturnedSeq = inboxMessages.reduce((acc, m) => Math.max(acc, m.seq), 0);
+      if (maxReturnedSeq > 0) {
+        this.store.markSessionMessagesRead(targetId, maxReturnedSeq);
+      }
+    }
 
     if (live && (live.lastTurnId || live.activeTurnId || live.finalAgentMessages.length > 0 || live.streamingText)) {
       const replyText = truncateText(

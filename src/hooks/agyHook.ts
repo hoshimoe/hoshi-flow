@@ -176,13 +176,12 @@ export function processAgyHookEvent(
       : [];
 
     if (claimed.length > 0) {
-      const { systemText, userMarkdown } = formatPeerInjection(peerId, claimed, true);
+      const { systemText } = formatPeerInjection(peerId, claimed, true);
       return {
         injectSteps: [
           {
             systemMessage: {
               systemMessage: systemText,
-              metadata: { user_markdown: userMarkdown },
             },
           },
         ],
@@ -209,13 +208,12 @@ export function processAgyHookEvent(
     if (claimed.length === 0) {
       return {};
     }
-    const { systemText, userMarkdown } = formatPeerInjection(peerId, claimed, false);
+    const { systemText } = formatPeerInjection(peerId, claimed, false);
     return {
       injectSteps: [
         {
           systemMessage: {
             systemMessage: systemText,
-            metadata: { user_markdown: userMarkdown },
           },
         },
       ],

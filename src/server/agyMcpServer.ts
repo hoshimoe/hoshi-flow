@@ -179,7 +179,7 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
   const server = new McpServer(
     {
       name: "hoshi-flow",
-      version: "0.4.0",
+      version: "0.4.1",
     },
     {
       instructions: [
@@ -822,10 +822,15 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
       });
       const lines = [
         `同儕收件匣 (${result.targetPeer})：取得 ${result.messages.length} 則 · 未讀 ${result.unreadCount} · lastSeq=${result.lastSeq}${result.ackedCount > 0 ? ` · 本次已確認 ${result.ackedCount} 則` : ""}`,
-        ...result.messages.slice(-15).map(
-          (m) =>
-            `- #${m.seq} [${m.kind}${m.priority === "high" ? "/HIGH" : ""}] ${m.from} → ${m.to} | ${m.title}: ${m.message.slice(0, 180)}`,
-        ),
+        ...result.messages.slice(-15).map((m) => {
+          const body =
+            m.message.length > 4000 ? `${m.message.slice(0, 4000)}…` : m.message;
+          const filesLine = m.files?.length ? `\n  Files: ${m.files.join(", ")}` : "";
+          const wfTag = m.workflowId
+            ? ` · ${m.workflowId}${m.taskId ? `/${m.taskId}` : ""}`
+            : "";
+          return `\n### #${m.seq} [${m.kind}${m.priority === "high" ? "/HIGH" : ""} · ${m.deliveryStatus}${wfTag}] ${m.from} → ${m.to}\nTitle: ${m.title}\n${body}${filesLine}`;
+        }),
       ];
       return {
         content: [{ type: "text", text: lines.join("\n") }],

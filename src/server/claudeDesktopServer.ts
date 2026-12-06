@@ -206,7 +206,7 @@ export function createClaudeDesktopMcpServer(options: ClaudeDesktopMcpOptions = 
   const server = new McpServer(
     {
       name: "hoshi-flow-claude",
-      version: "0.4.0",
+      version: "0.4.1",
     },
     {
       instructions: [
@@ -999,6 +999,50 @@ export function createClaudeDesktopMcpServer(options: ClaudeDesktopMcpOptions = 
       }
       store.bindRole(args.role as SessionRole, args.session_id);
       const res = { ok: true, mode: "standalone_store", roleBindings: store.readState().roleBindings };
+      return {
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+        structuredContent: res,
+      };
+    },
+  );
+
+  server.registerTool(
+    "get_bridge_inbox",
+    {
+      title: "Read / Acknowledge Bridge Inbox",
+      description: "Read Codex <-> AGY inbox messages and optionally mark messages read up to ack_up_to_seq.",
+      inputSchema: {
+        since_seq: z.number().int().min(0).optional(),
+        unread_only: z.boolean().optional(),
+        session_id: z.string().optional(),
+        role: ROLE_ENUM.optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+        ack_up_to_seq: z.number().int().min(0).optional(),
+      },
+    },
+    async (args) => {
+      const live = await forwardToLiveBridge(store, "get_bridge_inbox", args, 10_000);
+      if (live.forwarded) {
+        return {
+          content: [{ type: "text", text: JSON.stringify(live.result, null, 2) }],
+          structuredContent: live.result,
+        };
+      }
+      const ackedCount =
+        typeof args.ack_up_to_seq === "number" ? store.markMessagesRead(args.ack_up_to_seq) : 0;
+      const listed = store.listMessages({
+        sinceSeq: args.since_seq,
+        unreadOnly: args.unread_only,
+        sessionId: args.session_id,
+        role: args.role as SessionRole | undefined,
+        limit: args.limit ?? 50,
+      });
+      const res = {
+        mode: "standalone_store",
+        messages: listed.messages,
+        lastSeq: listed.lastSeq,
+        ackedCount,
+      };
       return {
         content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
         structuredContent: res,

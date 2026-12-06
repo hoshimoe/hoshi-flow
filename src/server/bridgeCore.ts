@@ -1518,6 +1518,10 @@ export class BridgeCore {
       return { ...wf, tasks: wf.tasks.map((t) => ({ ...t })) };
     });
 
+    if (workflow.status === "archived") {
+      this.manager.store.cleanupArchivedWorkflow(workflow.workflowId);
+    }
+
     const summaryAfter = computeWorkflowSummary(workflow);
     const newlyUnblockedTaskIds = summaryAfter.readyTaskIds.filter((id) => !readyBefore.has(id));
     const notifications: PeerMessage[] = [];
@@ -2180,6 +2184,8 @@ export class BridgeCore {
       lastError = err instanceof Error ? err.message : String(err);
     }
 
+    this.manager.store.expireStalePendingQuestions();
+    this.manager.store.cleanupAllArchivedWorkflows();
     const agyConversations = await this.listAgyConversations({ limit: 15 }).catch(() => []);
     const state = this.manager.store.readState();
     return {

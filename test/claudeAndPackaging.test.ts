@@ -138,11 +138,12 @@ describe("Claude Desktop Peer Bus, MCP App Server & Release Packaging", () => {
       // Auto-registers itself on startup.
       expect(store.readState().peers["claude:architect"]?.platform).toBe("claude");
 
-      // Exposes 22 tools including open_bridge_panel + MCP App ui:// resource.
+      // Exposes 23 tools including open_bridge_panel + get_bridge_inbox + MCP App ui:// resource.
       const listed = await mcpClient.listTools();
       const byName = new Map(listed.tools.map((t) => [t.name, t]));
-      expect(byName.size).toBe(22);
+      expect(byName.size).toBe(23);
       expect(byName.has("open_bridge_panel")).toBe(true);
+      expect(byName.has("get_bridge_inbox")).toBe(true);
       expect(byName.has("send_peer_message")).toBe(true);
       expect(byName.has("create_workflow")).toBe(true);
       expect(byName.has("app_get_dashboard_state")).toBe(true);

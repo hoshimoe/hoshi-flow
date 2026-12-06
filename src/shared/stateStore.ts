@@ -439,9 +439,87 @@ export class StateStore {
     });
   }
 
+  public markSessionMessagesRead(sessionId: string, upToSeq?: number): number {
+    const pre = this.readState();
+    const hasUnread = pre.inbox.some(
+      (m) =>
+        !m.read &&
+        m.fromSessionId === sessionId &&
+        (upToSeq === undefined || m.seq <= upToSeq),
+    );
+    if (!hasUnread) return 0;
+
+    return this.mutateState((state) => {
+      let count = 0;
+      for (const msg of state.inbox) {
+        if (
+          !msg.read &&
+          msg.fromSessionId === sessionId &&
+          (upToSeq === undefined || msg.seq <= upToSeq)
+        ) {
+          msg.read = true;
+          count += 1;
+        }
+      }
+      return count;
+    });
+  }
+
   public savePendingQuestion(req: PendingRequest): void {
     this.mutateState((state) => {
       state.pendingQuestions[req.requestId] = req;
+    });
+  }
+
+  public expireStalePendingQuestions(maxAgeMs = 24 * 60 * 60 * 1000): number {
+    const cutoff = Date.now() - maxAgeMs;
+    const pre = this.readState();
+    const hasStale = Object.values(pre.pendingQuestions).some((q) => {
+      if (q.status !== "pending") return false;
+      const ts = Date.parse(q.createdAt);
+      return Number.isFinite(ts) && ts < cutoff;
+    });
+    if (!hasStale) return 0;
+
+    return this.mutateState((state) => {
+      const now = new Date().toISOString();
+      let count = 0;
+      for (const q of Object.values(state.pendingQuestions)) {
+        if (q.status !== "pending") continue;
+        const ts = Date.parse(q.createdAt);
+        if (Number.isFinite(ts) && ts < cutoff) {
+          q.status = "timed_out";
+          q.resolution = { dismissed: true, reason: "expired_stale" };
+          q.resolvedAt = now;
+          count += 1;
+        }
+      }
+      return count;
+    });
+  }
+
+  public dismissPendingQuestionsForSession(
+    sessionId: string,
+    reason = "session_archived",
+  ): number {
+    const pre = this.readState();
+    const hasMatch = Object.values(pre.pendingQuestions).some(
+      (q) => q.status === "pending" && q.sessionId === sessionId,
+    );
+    if (!hasMatch) return 0;
+
+    return this.mutateState((state) => {
+      const now = new Date().toISOString();
+      let count = 0;
+      for (const q of Object.values(state.pendingQuestions)) {
+        if (q.status === "pending" && q.sessionId === sessionId) {
+          q.status = "timed_out";
+          q.resolution = { dismissed: true, reason };
+          q.resolvedAt = now;
+          count += 1;
+        }
+      }
+      return count;
     });
   }
 
@@ -592,6 +670,8 @@ export class StateStore {
       list = list.filter((m) => {
         if (m.deliveryStatus === "read") return false;
         if (reader && Array.isArray(m.readBy) && m.readBy.includes(reader)) return false;
+        const wfId = m.workflowId ?? (m.to.startsWith("workflow:") ? m.to.slice("workflow:".length) : undefined);
+        if (wfId && state.workflows[wfId]?.status === "archived") return false;
         return true;
       });
     }
@@ -619,6 +699,10 @@ export class StateStore {
         if (Array.isArray(msg.deliveredTo) && msg.deliveredTo.includes(targetPeer)) continue;
 
         const isDirect = msg.to === targetPeer;
+        const wfId =
+          msg.workflowId ??
+          (msg.to.startsWith("workflow:") ? msg.to.slice("workflow:".length) : undefined);
+        if (wfId && state.workflows[wfId]?.status === "archived") continue;
         if (opts.directOnly && !isDirect) continue;
         if (!isDirect && !this.doesMessageMatchTarget(msg, targetPeer, state.workflows)) continue;
 
@@ -699,6 +783,69 @@ export class StateStore {
       wf.updatedAt = new Date().toISOString();
       return res;
     });
+  }
+
+  public cleanupArchivedWorkflow(workflowId: string): {
+    updatedPeers: number;
+    closedMessages: number;
+  } {
+    const wfTarget = `workflow:${workflowId}`;
+    return this.mutateState((state) => {
+      const now = new Date().toISOString();
+      let updatedPeers = 0;
+      for (const peer of Object.values(state.peers)) {
+        if (Array.isArray(peer.workflowIds) && peer.workflowIds.includes(workflowId)) {
+          const next = peer.workflowIds.filter((id) => id !== workflowId);
+          peer.workflowIds = next.length > 0 ? next : undefined;
+          updatedPeers += 1;
+        }
+      }
+
+      let closedMessages = 0;
+      for (const msg of state.peerMessages) {
+        if (
+          msg.deliveryStatus !== "read" &&
+          (msg.workflowId === workflowId || msg.to === wfTarget)
+        ) {
+          msg.deliveryStatus = "read";
+          msg.readAt = now;
+          closedMessages += 1;
+        }
+      }
+
+      return { updatedPeers, closedMessages };
+    });
+  }
+
+  public cleanupAllArchivedWorkflows(): { updatedPeers: number; closedMessages: number } {
+    const pre = this.readState();
+    const archivedIds = new Set(
+      Object.values(pre.workflows)
+        .filter((w) => w.status === "archived")
+        .map((w) => w.workflowId),
+    );
+    if (archivedIds.size === 0) return { updatedPeers: 0, closedMessages: 0 };
+
+    const needsPeerCleanup = Object.values(pre.peers).some(
+      (p) => Array.isArray(p.workflowIds) && p.workflowIds.some((id) => archivedIds.has(id)),
+    );
+    const needsMsgCleanup = pre.peerMessages.some((m) => {
+      if (m.deliveryStatus === "read") return false;
+      const wfId = m.workflowId ?? (m.to.startsWith("workflow:") ? m.to.slice("workflow:".length) : undefined);
+      return Boolean(wfId && archivedIds.has(wfId));
+    });
+    if (!needsPeerCleanup && !needsMsgCleanup) {
+      return { updatedPeers: 0, closedMessages: 0 };
+    }
+
+    let updatedPeers = 0;
+    let closedMessages = 0;
+    for (const id of archivedIds) {
+      const res = this.cleanupArchivedWorkflow(id);
+      updatedPeers += res.updatedPeers;
+      closedMessages += res.closedMessages;
+    }
+    return { updatedPeers, closedMessages };
   }
 
   public writeRuntimeInfo(info: RuntimeEndpointInfo): void {

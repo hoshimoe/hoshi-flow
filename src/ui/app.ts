@@ -73,7 +73,7 @@ const TAB_ICONS: Record<ActiveTab, IconName> = {
 
 const FALLBACK_EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh"];
 
-const app = new App({ name: "hoshi-flow-ui", version: "0.4.0" }, {});
+const app = new App({ name: "hoshi-flow-ui", version: "0.4.1" }, {});
 
 let currentLocale: UiLocale = detectInitialLocale();
 let localeUserOverride = false;
@@ -350,6 +350,7 @@ function renderStaticChrome(): void {
   $("pending-heading").textContent = tr("inboxPendingTitle");
   $("ico-messages-title").innerHTML = icon("handoff", 15);
   $("messages-heading").textContent = tr("inboxMessagesTitle");
+  $("btn-inbox-mark-all").textContent = tr("inboxMarkAllRead");
 
   $("ico-hub-title").innerHTML = icon("workflow", 15);
   $("settings-hub-heading").textContent = tr("settingsHubTitle");
@@ -1674,6 +1675,7 @@ function renderInbox(isSilentPoll = false): void {
                       .join("")}
                     <input type="text" class="input" style="flex:1;min-width:140px" placeholder="${escapeHtml(tr("inboxReplyPlaceholder"))}" data-reply-input />
                     <button type="button" class="btn btn-primary" data-send-reply>${icon("send", 12)}<span>${escapeHtml(tr("inboxSendReply"))}</span></button>
+                    <button type="button" class="btn btn-subtle" data-dismiss-req>${icon("x", 12)}<span>${escapeHtml(tr("inboxDismiss"))}</span></button>
                   </div>`
             }
           </div>
@@ -1711,8 +1713,17 @@ function renderInbox(isSilentPoll = false): void {
         showToast(tr("toastReplySent"));
         await refreshDashboard();
       });
+      card.querySelector<HTMLButtonElement>("[data-dismiss-req]")?.addEventListener("click", async () => {
+        await callTool("respond_codex_request", { request_id: reqId, decision: "cancel" });
+        showToast(tr("inboxDismissed"));
+        await refreshDashboard();
+      });
     });
   }
+
+  const unreadInbox = messages.filter((m) => !m.read && m.direction === "codex_to_agy");
+  const markAllBtn = $("btn-inbox-mark-all");
+  markAllBtn.classList.toggle("hidden", unreadInbox.length === 0);
 
   if (messages.length === 0) {
     messagesEl.innerHTML = `<div class="empty-state">${escapeHtml(tr("inboxMessagesEmpty"))}</div>`;
@@ -2250,6 +2261,16 @@ function setupUiEvents(): void {
     if (ev.key === "Enter") {
       ev.preventDefault();
       void handlePeerSend();
+    }
+  });
+
+  $("btn-inbox-mark-all").addEventListener("click", async () => {
+    const maxSeq = (dashboard?.inbox ?? []).reduce((acc, m) => Math.max(acc, m.seq), 0);
+    if (maxSeq <= 0) return;
+    const res = await callTool("get_bridge_inbox", { ack_up_to_seq: maxSeq, limit: 1 });
+    if (res) {
+      showToast(tr("inboxMarkedAllRead"));
+      await refreshDashboard(false);
     }
   });
 }

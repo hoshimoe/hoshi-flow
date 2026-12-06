@@ -108,7 +108,7 @@ export function createCodexReverseStdioServer(dataDir?: string): McpServer {
   const store = new StateStore(dataDir ?? resolveSharedDataDir());
   const server = new McpServer({
     name: "hoshi-flow-reverse",
-    version: "0.4.0",
+    version: "0.4.1",
   });
 
   server.registerTool(

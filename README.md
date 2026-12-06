@@ -18,7 +18,7 @@
   </p>
 
   <p>
-    <strong>English</strong> · <a href="./README.zh-TW.md">繁體中文</a>
+    <strong>English</strong> · <a href="./README.zh-TW.md">繁體中文</a> · <a href="./README.zh-CN.md">简体中文</a> · <a href="./README.ja.md">日本語</a>
     &nbsp;&nbsp;|&nbsp;&nbsp;
     <a href="#preview-screenshots">Screenshots</a> ·
     <a href="#antigravity-agy-cross-conversation-messaging">AGY Cross-Session</a> ·
@@ -240,18 +240,16 @@ Requires **Node.js 22+**. This repository integrates with [`hoshi-build`](./.hos
 ```bash
 git clone https://github.com/hoshimoe/hoshi-flow.git
 cd hoshi-flow
-npm ci
 
 # Using hoshi-build:
-hoshi check
-hoshi build
-hoshi test
-hoshi run install-plugins      # Installs Antigravity, Codex, and Claude Desktop plugins
-hoshi run package-plugins      # Builds release/*.zip, release/*.mcpb & SHA256SUMS.txt
-hoshi run smoke                # Runs live end-to-end Codex App Server smoke test
+hoshi setup                    # Install dependencies (npm ci)
+hoshi test                     # Full check & verification (typecheck, build, test)
+hoshi run install-plugins      # Install Antigravity, Codex, and Claude Desktop plugins
+hoshi run package-plugins      # Package release/*.zip, release/*.mcpb & SHA256SUMS.txt
+hoshi run smoke                # Run live end-to-end Codex App Server smoke test
 
 # Or directly via npm:
-npm run typecheck && npm run build && npm test && npm run install:plugins
+npm ci && npm run typecheck && npm run build && npm test && npm run install:plugins
 ```
 
 ---

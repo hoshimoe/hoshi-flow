@@ -18,7 +18,7 @@
   </p>
 
   <p>
-    <a href="./README.md">English</a> · <strong>繁體中文</strong>
+    <a href="./README.md">English</a> · <strong>繁體中文</strong> · <a href="./README.zh-CN.md">简体中文</a> · <a href="./README.ja.md">日本語</a>
     &nbsp;&nbsp;|&nbsp;&nbsp;
     <a href="#介面預覽截圖">預覽截圖</a> ·
     <a href="#antigravity-agy-跨會話互傳訊息實戰">AGY 跨會話</a> ·
@@ -193,11 +193,9 @@ flowchart LR
 ```bash
 git clone https://github.com/hoshimoe/hoshi-flow.git
 cd hoshi-flow
-npm ci
 
-hoshi check
-hoshi build
-hoshi test
+hoshi setup                    # 安裝相依套件（npm ci）
+hoshi test                     # 完整檢查、建置與測試（typecheck / build / test）
 hoshi run install-plugins      # 同步安裝 Antigravity、Codex 與 Claude Desktop 外掛
 hoshi run package-plugins      # 打包 release/*.zip、release/*.mcpb 與 SHA256SUMS.txt
 hoshi run smoke                # 執行實機 Codex App Server 端對端連通性驗證

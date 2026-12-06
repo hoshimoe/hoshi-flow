@@ -339,6 +339,77 @@ describe("Same-Origin Peer Bus & Multi-Agent Workflow Engine", () => {
       await manager.close();
     }
   });
+
+  it("cleans up archived workflow peers/messages, expires stale pending questions, and tracks session inbox read state", async () => {
+    const { store, manager, core } = createTestCore();
+    const ownerAgy = "abababab-abab-4bab-8bab-abababababab";
+
+    try {
+      // 1. Archiving a workflow must strip workflowIds from peers and close queued workflow messages.
+      const wf = await core.createWorkflow({
+        title: "Temporary Workflow",
+        goal: "Verify archive cleanup",
+        owner: `agy:${ownerAgy}`,
+      });
+      expect(store.readState().peers[`agy:${ownerAgy}`]?.workflowIds).toContain(
+        wf.workflow.workflowId,
+      );
+
+      await core.updateWorkflowTask({
+        workflowId: wf.workflow.workflowId,
+        taskId: "",
+        workflowStatus: "archived",
+      });
+      expect(store.readState().peers[`agy:${ownerAgy}`]?.workflowIds).toBeUndefined();
+      const remainingUnread = store.listPeerMessages({
+        workflowId: wf.workflow.workflowId,
+        unreadOnly: true,
+      }).messages;
+      expect(remainingUnread).toHaveLength(0);
+
+      // 2. Stale pending questions (>24h) auto-expire on listPendingRequests.
+      store.savePendingQuestion({
+        requestId: "req_stale_old",
+        sessionId: "00000000-0000-4000-8000-000000000099",
+        kind: "orchestrator_question",
+        source: "dynamic_tool",
+        summary: "Old question from 3 days ago",
+        payload: { question: "Old?" },
+        createdAt: new Date(Date.now() - 72 * 60 * 60 * 1000).toISOString(),
+        status: "pending",
+      });
+      expect(manager.listPendingRequests()).toHaveLength(0);
+      expect(store.getPendingQuestion("req_stale_old")?.status).toBe("timed_out");
+
+      // 3. Session-scoped dismissal & inbox read tracking work cleanly.
+      const sid = "00000000-0000-4000-8000-000000000088";
+      store.savePendingQuestion({
+        requestId: "req_active_session",
+        sessionId: sid,
+        kind: "orchestrator_question",
+        source: "reverse_mcp",
+        summary: "Fresh question",
+        payload: { question: "Fresh?" },
+        createdAt: new Date().toISOString(),
+        status: "pending",
+      });
+      store.appendMessage({
+        direction: "codex_to_agy",
+        source: "dynamic_tool",
+        fromSessionId: sid,
+        kind: "finding",
+        title: "Review finding",
+        message: "Sample finding",
+      });
+      expect(store.listMessages({ unreadOnly: true }).messages).toHaveLength(1);
+      expect(store.dismissPendingQuestionsForSession(sid)).toBe(1);
+      expect(store.markSessionMessagesRead(sid)).toBe(1);
+      expect(store.listMessages({ unreadOnly: true }).messages).toHaveLength(0);
+      expect(manager.listPendingRequests(sid)).toHaveLength(0);
+    } finally {
+      await manager.close();
+    }
+  });
 });
 
 describe("Antigravity Lifecycle Hook (SessionStart / PreInvocation / Stop)", () => {
@@ -384,11 +455,11 @@ describe("Antigravity Lifecycle Hook (SessionStart / PreInvocation / Stop)", () 
       store,
     );
     const firstSteps = firstPre.injectSteps as Array<{
-      systemMessage: { systemMessage: string; metadata?: { user_markdown?: string } };
+      systemMessage: { systemMessage: string };
     }>;
     expect(firstSteps).toHaveLength(1);
     expect(firstSteps[0].systemMessage.systemMessage).toContain("Hello from sibling AGY");
-    expect(firstSteps[0].systemMessage.metadata?.user_markdown).toContain("Hoshi Flow");
+    expect(Object.keys(firstSteps[0].systemMessage)).toEqual(["systemMessage"]);
 
     // Second PreInvocation must not re-deliver the same message.
     const secondPre = processAgyHookEvent(
