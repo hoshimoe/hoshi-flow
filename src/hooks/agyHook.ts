@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { verifyAgyLsConnection } from "../shared/agyConversations.js";
 import { StateStore, resolveSharedDataDir } from "../shared/stateStore.js";
 import type { BridgeStateFile, PeerMessage } from "../shared/types.js";
 
@@ -158,7 +159,15 @@ function ensurePeerRegistered(
 export function processAgyHookEvent(
   payload: AgyHookInput,
   store: StateStore,
+  env: NodeJS.ProcessEnv = process.env,
 ): AgyHookOutput {
+  // Capture live Antigravity Language Server address/CSRF token whenever Antigravity exposes them to hooks.
+  store.syncAgyLsRuntimeFromEnv(env, {
+    source: "hook",
+    cwd: payload.cwd,
+    workspacePaths: payload.workspacePaths,
+  });
+
   const convId = payload.conversationId?.trim();
   const eventName = payload.hookEventName?.trim() || "";
   if (!convId || !eventName) {
@@ -246,7 +255,49 @@ export function processAgyHookEvent(
   return {};
 }
 
+async function runSyncLsEnv(): Promise<void> {
+  const store = new StateStore(resolveSharedDataDir(process.env));
+  const saved = store.syncAgyLsRuntimeFromEnv(process.env, {
+    source: "shell_sync",
+    cwd: process.cwd(),
+    throttleMs: 0,
+  });
+  if (!saved) {
+    process.stdout.write(
+      `${JSON.stringify({
+        ok: false,
+        error:
+          "ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN are not set in this shell. Run this command inside an Antigravity terminal / agent shell, or enable the hoshi-flow/peer-bus sidecar.",
+        dataDir: store.dataDir,
+      })}\n`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  const verified = await verifyAgyLsConnection(process.env, store);
+  process.stdout.write(
+    `${JSON.stringify({
+      ok: verified.ok,
+      lsAddress: saved.lsAddress,
+      source: saved.source,
+      defaultProjectId: saved.defaultProjectId ?? null,
+      agentapiAvailable: verified.agentapiAvailable,
+      dataDir: store.dataDir,
+      updatedAt: saved.updatedAt,
+      ...(verified.error ? { error: verified.error } : {}),
+    })}\n`,
+  );
+  if (!verified.ok) {
+    process.exitCode = 1;
+  }
+}
+
 function runCli(): void {
+  if (process.argv.includes("--sync-ls-env")) {
+    void runSyncLsEnv();
+    return;
+  }
   try {
     const raw = fs.readFileSync(0, "utf8").trim();
     if (!raw) {
@@ -255,7 +306,7 @@ function runCli(): void {
     }
     const payload = JSON.parse(raw) as AgyHookInput;
     const store = new StateStore(resolveSharedDataDir(process.env));
-    const output = processAgyHookEvent(payload, store);
+    const output = processAgyHookEvent(payload, store, process.env);
     process.stdout.write(`${JSON.stringify(output)}\n`);
   } catch {
     // Hooks must never crash or block Antigravity on malformed input or transient I/O errors.

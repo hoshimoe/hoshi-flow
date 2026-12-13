@@ -123,6 +123,7 @@ function ensureBuilt() {
     path.join(distDir, "hoshi-flow-codex-mcp.mjs"),
     path.join(distDir, "hoshi-flow-claude-mcp.mjs"),
     path.join(distDir, "hoshi-flow-hook.mjs"),
+    path.join(distDir, "hoshi-flow-sidecar.mjs"),
     path.join(distDir, "ui", "app.html"),
   ];
   for (const file of required) {
@@ -184,6 +185,16 @@ function buildAntigravityZip() {
     },
   };
 
+  // Portable sidecar.json (no hardcoded home paths; hoshi-flow defaults to ~/.hoshi-flow on every OS).
+  const sidecarConfig = {
+    display_name: "Hoshi Flow Peer Bus Wake Daemon",
+    description:
+      "Keeps Hoshi Flow connected to Antigravity's local agentapi / ConversationService so Codex, Claude Desktop, and sibling AGY conversations can automatically wake existing AGY conversations and spawn new AGY conversations.",
+    command: "node",
+    args: ["../../dist/hoshi-flow-sidecar.mjs"],
+    restart_policy: "always",
+  };
+
   const agySkill = `---
 name: hoshi-flow
 description: Orchestrate cross-agent (Antigravity / Codex / Claude Desktop) and same-origin (AGY<->AGY) peer messaging, progress sync, and stateful DAG workflows via Hoshi Flow.
@@ -191,7 +202,7 @@ description: Orchestrate cross-agent (Antigravity / Codex / Claude Desktop) and 
 
 # Hoshi Flow — Cross-Agent & AGY Cross-Conversation Workflow Guide
 
-- **Same-Origin AGY <-> AGY Messaging**: Use \`send_peer_message(from_session="agy:<self>", to="agy:<target>", ...)\` and \`get_peer_messages\`. Lifecycle hooks (\`SessionStart\` / \`PreInvocation\` / \`Stop\`) automatically inject incoming messages into target AGY conversations.
+- **Same-Origin AGY <-> AGY & Cross-Agent Wake**: Use \`send_peer_message(from_session="agy:<self>", to="agy:<target>", ...)\` and \`get_peer_messages\`. Enable the bundled \`hoshi-flow/peer-bus\` sidecar (or run \`node ~/.gemini/config/plugins/hoshi-flow/dist/hoshi-flow-hook.mjs --sync-ls-env\` once from an Antigravity shell) so deliveries to existing \`agy:<id>\` automatically wake idle conversations via \`agentapi send-message\` and \`new:agy\` spawns new conversations automatically. Lifecycle hooks (\`SessionStart\` / \`PreInvocation\` / \`Stop\`) act as an automatic fallback.
 - **Cross-Agent Coordination**: Address Codex (\`dev\` / \`review\` / \`test\` / \`codex:<id>\`), Claude Desktop (\`claude:desktop\` / \`claude:<id>\`), workflow channels (\`workflow:<wfId>\`), or \`broadcast\`.
 - **Stateful DAG Workflows**: Use \`create_workflow\`, \`dispatch_workflow_task\`, \`update_workflow_task\`, and \`get_workflow\` to coordinate multi-stage tasks with automatic upstream context bundling and unblock alerts.
 `;
@@ -208,6 +219,10 @@ description: Orchestrate cross-agent (Antigravity / Codex / Claude Desktop) and 
     { name: `${prefix}plugin.json`, data: `${JSON.stringify(pluginJson, null, 2)}\n` },
     { name: `${prefix}mcp_config.json`, data: `${JSON.stringify(mcpConfig, null, 2)}\n` },
     { name: `${prefix}hooks.json`, data: `${JSON.stringify(hooksConfig, null, 2)}\n` },
+    {
+      name: `${prefix}sidecars/peer-bus/sidecar.json`,
+      data: `${JSON.stringify(sidecarConfig, null, 2)}\n`,
+    },
     { name: `${prefix}assets/logo.svg`, data: LOGO_SVG },
     { name: `${prefix}skills/hoshi-flow/SKILL.md`, data: agySkill },
     { name: `${prefix}rules/AGENTS.md`, data: agyRule },
@@ -218,6 +233,10 @@ description: Orchestrate cross-agent (Antigravity / Codex / Claude Desktop) and 
     {
       name: `${prefix}dist/hoshi-flow-hook.mjs`,
       data: fs.readFileSync(path.join(distDir, "hoshi-flow-hook.mjs")),
+    },
+    {
+      name: `${prefix}dist/hoshi-flow-sidecar.mjs`,
+      data: fs.readFileSync(path.join(distDir, "hoshi-flow-sidecar.mjs")),
     },
     {
       name: `${prefix}dist/ui/app.html`,

@@ -53,10 +53,21 @@ await esbuild.build({
   },
 });
 
-// 4. Bundle Antigravity lifecycle hook (SessionStart / PreInvocation / Stop)
+// 4. Bundle Antigravity lifecycle hook (SessionStart / PreInvocation / Stop + --sync-ls-env)
 await esbuild.build({
   entryPoints: [path.join(rootDir, "src", "hooks", "agyHook.ts")],
   outfile: path.join(distDir, "hoshi-flow-hook.mjs"),
+  bundle: true,
+  platform: "node",
+  target: "node22",
+  format: "esm",
+  sourcemap: false,
+});
+
+// 4b. Bundle Antigravity plugin sidecar daemon (syncs LS runtime & wakes AGY conversations via agentapi)
+await esbuild.build({
+  entryPoints: [path.join(rootDir, "src", "sidecar", "agySidecar.ts")],
+  outfile: path.join(distDir, "hoshi-flow-sidecar.mjs"),
   bundle: true,
   platform: "node",
   target: "node22",
@@ -103,6 +114,7 @@ const stats = [
   "hoshi-flow-codex-mcp.mjs",
   "hoshi-flow-claude-mcp.mjs",
   "hoshi-flow-hook.mjs",
+  "hoshi-flow-sidecar.mjs",
   path.join("ui", "app.html"),
 ].map((rel) => {
   const full = path.join(distDir, rel);

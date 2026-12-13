@@ -11,15 +11,22 @@ import {
   type SendMessageResult,
 } from "../codex/sessionManager.js";
 import {
+  buildAgyLsMissingHint,
+  formatAgyPeerWakeContent,
+  hasAgyLsConnection,
   listAgyConversations,
   readAgyConversationTranscript,
   resolveAgyConversationId,
+  resolveAgyLsConnection,
   triggerAgyConversation,
+  wakeAgyConversation,
   type TriggerAgyConversationResult,
 } from "../shared/agyConversations.js";
 import { getRoleLabel, isSessionRole, normalizeModelAlias, ROLE_PRESETS } from "../shared/roles.js";
 import type {
   AgyConversationMeta,
+  AgyLsRuntimeInfo,
+  AgyWakeResult,
   BridgeMessage,
   BridgeSessionMeta,
   CodexModelSummary,
@@ -108,6 +115,7 @@ export interface SendPeerMessageResult {
   targetPeer: string;
   sendResult?: SendMessageResult;
   agyConversation?: TriggerAgyConversationResult;
+  agyWake?: AgyWakeResult;
   deliveryHint?: string;
 }
 
@@ -446,6 +454,7 @@ export class BridgeCore {
       limit: opts.limit ?? 15,
       searchTerm: opts.searchTerm,
       env: this.env,
+      store: this.manager.store,
     });
   }
 
@@ -814,6 +823,157 @@ export class BridgeCore {
     return lines.filter((line, idx) => line !== "" || idx >= 5).join("\n");
   }
 
+  private async deliverDirectAgyPeerMessage(input: {
+    fromCanonical: string;
+    fromLabel?: string;
+    targetCanonical: string;
+    targetSessionId: string;
+    targetLabel?: string;
+    kind: PeerMessageKind;
+    priority: "normal" | "high";
+    title: string;
+    message: string;
+    workflowId?: string;
+    taskId?: string;
+    files?: string[];
+    artifacts?: string[];
+    replyToId?: string;
+    requiresReply?: boolean;
+    deliverLive?: boolean;
+  }): Promise<{
+    message: PeerMessage;
+    delivery: "delivered_live" | "queued_for_agy";
+    agyWake?: AgyWakeResult;
+    deliveryHint: string;
+  }> {
+    const isSelf = input.fromCanonical === input.targetCanonical;
+    const shouldTryLiveWake = input.deliverLive !== false && (!isSelf || input.deliverLive === true);
+
+    if (!shouldTryLiveWake) {
+      const peerMsg = this.manager.store.appendPeerMessage({
+        from: input.fromCanonical,
+        fromLabel: input.fromLabel,
+        to: input.targetCanonical,
+        toLabel: input.targetLabel,
+        kind: input.kind,
+        priority: input.priority,
+        title: input.title,
+        message: input.message,
+        workflowId: input.workflowId,
+        taskId: input.taskId,
+        files: input.files,
+        artifacts: input.artifacts,
+        replyToId: input.replyToId,
+        requiresReply: input.requiresReply,
+        noAutoWake: input.deliverLive === false,
+        deliveryStatus: "queued",
+      });
+      this.peerEvents.emit("message", peerMsg);
+      return {
+        message: peerMsg,
+        delivery: "queued_for_agy",
+        deliveryHint:
+          input.deliverLive === false
+            ? "Queued for target AGY conversation (deliver_live=false). Auto-delivered via Hoshi Flow lifecycle hooks or readable via get_peer_messages."
+            : "Queued for target AGY conversation (self-addressed; skipped live wake). Auto-delivered via Hoshi Flow lifecycle hooks or readable via get_peer_messages.",
+      };
+    }
+
+    if (!hasAgyLsConnection(this.env, this.manager.store)) {
+      const peerMsg = this.manager.store.appendPeerMessage({
+        from: input.fromCanonical,
+        fromLabel: input.fromLabel,
+        to: input.targetCanonical,
+        toLabel: input.targetLabel,
+        kind: input.kind,
+        priority: input.priority,
+        title: input.title,
+        message: input.message,
+        workflowId: input.workflowId,
+        taskId: input.taskId,
+        files: input.files,
+        artifacts: input.artifacts,
+        replyToId: input.replyToId,
+        requiresReply: input.requiresReply,
+        deliveryStatus: "queued",
+      });
+      this.peerEvents.emit("message", peerMsg);
+      const agyWake: AgyWakeResult = {
+        woken: false,
+        conversationId: input.targetSessionId,
+        reason: "missing_ls_runtime",
+        error: buildAgyLsMissingHint(),
+      };
+      return {
+        message: peerMsg,
+        delivery: "queued_for_agy",
+        agyWake,
+        deliveryHint: `Queued for target AGY conversation (auto-wake unavailable: ${agyWake.error}). Auto-delivered via Hoshi Flow AGY lifecycle hooks (SessionStart / PreInvocation / Stop) or readable anytime via get_peer_messages / Hoshi Flow UI.`,
+      };
+    }
+
+    // Optimistically mark delivered_live before waking so the target's PreInvocation hook will not double-inject.
+    const optimisticMsg = this.manager.store.appendPeerMessage({
+      from: input.fromCanonical,
+      fromLabel: input.fromLabel,
+      to: input.targetCanonical,
+      toLabel: input.targetLabel,
+      kind: input.kind,
+      priority: input.priority,
+      title: input.title,
+      message: input.message,
+      workflowId: input.workflowId,
+      taskId: input.taskId,
+      files: input.files,
+      artifacts: input.artifacts,
+      replyToId: input.replyToId,
+      requiresReply: input.requiresReply,
+      deliveryStatus: "delivered_live",
+      deliveredTo: [input.targetCanonical],
+    });
+
+    const formatted = formatAgyPeerWakeContent(optimisticMsg);
+    const agyWake = await wakeAgyConversation(
+      {
+        conversationId: input.targetSessionId,
+        title: formatted.title,
+        message: formatted.content,
+        seq: optimisticMsg.seq,
+      },
+      { env: this.env, store: this.manager.store },
+    );
+
+    if (agyWake.woken) {
+      this.peerEvents.emit("message", optimisticMsg);
+      return {
+        message: optimisticMsg,
+        delivery: "delivered_live",
+        agyWake,
+        deliveryHint: `Delivered live and woke AGY conversation ${input.targetCanonical} via ${agyWake.method ?? "agentapi"}.`,
+      };
+    }
+
+    // Roll back to queued so lifecycle hooks can still deliver on next invocation.
+    const reverted =
+      this.manager.store.updatePeerMessageDelivery(optimisticMsg.id, {
+        deliveryStatus: "queued",
+        deliveredTo: null,
+        deliveredAt: null,
+      }) ?? {
+        ...optimisticMsg,
+        deliveryStatus: "queued" as const,
+        deliveredTo: undefined,
+        deliveredAt: undefined,
+      };
+    this.peerEvents.emit("message", reverted);
+    return {
+      message: reverted,
+      delivery: "queued_for_agy",
+      agyWake,
+      deliveryHint: `Queued for target AGY conversation (live wake failed: ${agyWake.error ?? agyWake.reason ?? "unknown"}). Auto-delivered via Hoshi Flow AGY lifecycle hooks on next invocation or readable anytime via get_peer_messages.`,
+    };
+  }
+
   public async sendPeerMessage(opts: SendPeerMessageOptions): Promise<SendPeerMessageResult> {
     const title = opts.title?.trim();
     const body = opts.message?.trim();
@@ -979,8 +1139,10 @@ export class BridgeCore {
           promptText: envelopeText,
           tags: ["hoshi-flow", kind, ...(workflowId ? [workflowId] : [])],
           model: opts.model,
+          cwd: opts.cwd,
         },
         this.env,
+        this.manager.store,
       );
 
       const canonicalTo =
@@ -1028,12 +1190,12 @@ export class BridgeCore {
         targetPeer: canonicalTo,
         agyConversation,
         deliveryHint: agyConversation.created
-          ? `Spawned new AGY conversation ${canonicalTo}.`
-          : "LS CSRF token is not present in the MCP server env. Use the returned agyConversation.launchPayload via ConversationService/CreateConversation if you want to spawn a new AGY conversation from shell, or address an existing agy:<id> conversation.",
+          ? `Spawned new AGY conversation ${canonicalTo} via ${agyConversation.method ?? "conversation_service"}.`
+          : `${agyConversation.error || buildAgyLsMissingHint()} You can also use agyConversation.launchPayload via ConversationService/CreateConversation from shell, or address an existing agy:<id> conversation.`,
       };
     }
 
-    // 3. Target is an existing AGY conversation (same-origin AGY <-> AGY or Codex -> AGY)
+    // 3. Target is an existing AGY conversation (same-origin AGY <-> AGY, Codex -> AGY, or Claude -> AGY)
     if (resolvedTarget.kind === "peer" && resolvedTarget.platform === "agy") {
       this.manager.store.upsertPeer({
         peerId: resolvedTarget.canonical,
@@ -1044,11 +1206,12 @@ export class BridgeCore {
       });
       addWorkflowParticipant(resolvedTarget.canonical);
 
-      const peerMsg = this.manager.store.appendPeerMessage({
-        from: fromCanonical,
+      const delivered = await this.deliverDirectAgyPeerMessage({
+        fromCanonical,
         fromLabel: opts.fromLabel,
-        to: resolvedTarget.canonical,
-        toLabel: resolvedTarget.label,
+        targetCanonical: resolvedTarget.canonical,
+        targetSessionId: resolvedTarget.sessionId,
+        targetLabel: resolvedTarget.label,
         kind,
         priority,
         title,
@@ -1059,17 +1222,16 @@ export class BridgeCore {
         artifacts: opts.artifacts,
         replyToId: opts.replyToId,
         requiresReply: opts.requiresReply,
-        deliveryStatus: "queued",
+        deliverLive: opts.deliverLive,
       });
-      this.peerEvents.emit("message", peerMsg);
 
       return {
         ok: true,
-        message: peerMsg,
-        delivery: "queued_for_agy",
+        message: delivered.message,
+        delivery: delivered.delivery,
         targetPeer: resolvedTarget.canonical,
-        deliveryHint:
-          "Queued for target AGY conversation. Auto-delivered via Hoshi Flow AGY lifecycle hooks (SessionStart / PreInvocation / Stop) or readable anytime via get_peer_messages / Hoshi Flow UI.",
+        agyWake: delivered.agyWake,
+        deliveryHint: delivered.deliveryHint,
       };
     }
 
@@ -1567,21 +1729,38 @@ export class BridgeCore {
 
       // 2. Direct alert to workflow owner when important state changes happen
       if (isUrgent && workflow.owner && workflow.owner !== updatedBy) {
-        const ownerMsg = this.manager.store.appendPeerMessage({
-          from: updatedBy,
-          to: workflow.owner,
-          kind: msgKind,
-          priority: "high",
-          title: `[Workflow ${workflow.workflowId}] ${updatedTask.taskId} ${updatedTask.status}`,
-          message: detailLines,
-          workflowId: workflow.workflowId,
-          taskId: updatedTask.taskId,
-          files: updatedTask.files,
-          artifacts: updatedTask.artifacts,
-          deliveryStatus: "queued",
-        });
-        this.peerEvents.emit("message", ownerMsg);
-        notifications.push(ownerMsg);
+        if (workflow.owner.startsWith("agy:")) {
+          const ownerDelivered = await this.deliverDirectAgyPeerMessage({
+            fromCanonical: updatedBy,
+            targetCanonical: workflow.owner,
+            targetSessionId: workflow.owner.slice("agy:".length),
+            kind: msgKind,
+            priority: "high",
+            title: `[Workflow ${workflow.workflowId}] ${updatedTask.taskId} ${updatedTask.status}`,
+            message: detailLines,
+            workflowId: workflow.workflowId,
+            taskId: updatedTask.taskId,
+            files: updatedTask.files,
+            artifacts: updatedTask.artifacts,
+          });
+          notifications.push(ownerDelivered.message);
+        } else {
+          const ownerMsg = this.manager.store.appendPeerMessage({
+            from: updatedBy,
+            to: workflow.owner,
+            kind: msgKind,
+            priority: "high",
+            title: `[Workflow ${workflow.workflowId}] ${updatedTask.taskId} ${updatedTask.status}`,
+            message: detailLines,
+            workflowId: workflow.workflowId,
+            taskId: updatedTask.taskId,
+            files: updatedTask.files,
+            artifacts: updatedTask.artifacts,
+            deliveryStatus: "queued",
+          });
+          this.peerEvents.emit("message", ownerMsg);
+          notifications.push(ownerMsg);
+        }
       }
 
       // 3. Direct unblock notification to assignees of newly unblocked downstream tasks
@@ -1589,27 +1768,44 @@ export class BridgeCore {
         const nextTask = workflow.tasks.find((t) => t.taskId === unblockedId);
         if (!nextTask?.assignee || nextTask.assignee === updatedBy) continue;
         if (nextTask.assignee === workflow.owner && isUrgent) continue; // Avoid duplicate mail to owner
-        const unblockMsg = this.manager.store.appendPeerMessage({
-          from: updatedBy,
-          to: nextTask.assignee,
-          kind: "sync",
-          priority: "high",
-          title: `[Workflow ${workflow.workflowId}] Task "${nextTask.taskId}" is now ready`,
-          message: [
-            `Upstream task "${updatedTask.taskId}" completed.`,
-            `Your task "${nextTask.taskId}" (${nextTask.title}) is now unblocked and ready to start.`,
-            updatedTask.resultSummary ? `Upstream summary: ${updatedTask.resultSummary}` : "",
-            updatedTask.files?.length ? `Upstream files: ${updatedTask.files.join(", ")}` : "",
-          ]
-            .filter(Boolean)
-            .join("\n"),
-          workflowId: workflow.workflowId,
-          taskId: nextTask.taskId,
-          files: updatedTask.files,
-          deliveryStatus: "queued",
-        });
-        this.peerEvents.emit("message", unblockMsg);
-        notifications.push(unblockMsg);
+        const unblockBody = [
+          `Upstream task "${updatedTask.taskId}" completed.`,
+          `Your task "${nextTask.taskId}" (${nextTask.title}) is now unblocked and ready to start.`,
+          updatedTask.resultSummary ? `Upstream summary: ${updatedTask.resultSummary}` : "",
+          updatedTask.files?.length ? `Upstream files: ${updatedTask.files.join(", ")}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+        if (nextTask.assignee.startsWith("agy:")) {
+          const unblockDelivered = await this.deliverDirectAgyPeerMessage({
+            fromCanonical: updatedBy,
+            targetCanonical: nextTask.assignee,
+            targetSessionId: nextTask.assignee.slice("agy:".length),
+            kind: "sync",
+            priority: "high",
+            title: `[Workflow ${workflow.workflowId}] Task "${nextTask.taskId}" is now ready`,
+            message: unblockBody,
+            workflowId: workflow.workflowId,
+            taskId: nextTask.taskId,
+            files: updatedTask.files,
+          });
+          notifications.push(unblockDelivered.message);
+        } else {
+          const unblockMsg = this.manager.store.appendPeerMessage({
+            from: updatedBy,
+            to: nextTask.assignee,
+            kind: "sync",
+            priority: "high",
+            title: `[Workflow ${workflow.workflowId}] Task "${nextTask.taskId}" is now ready`,
+            message: unblockBody,
+            workflowId: workflow.workflowId,
+            taskId: nextTask.taskId,
+            files: updatedTask.files,
+            deliveryStatus: "queued",
+          });
+          this.peerEvents.emit("message", unblockMsg);
+          notifications.push(unblockMsg);
+        }
       }
     }
 
@@ -1788,7 +1984,7 @@ export class BridgeCore {
 
     const resolved = await this.resolveAnySessionRef(sessionRef);
     if (resolved.platform === "agy") {
-      return readAgyConversationTranscript(resolved.id, turnLimit, this.env);
+      return readAgyConversationTranscript(resolved.id, turnLimit, this.env, this.manager.store);
     }
 
     const transcript = await this.manager.getSessionTranscript(resolved.id, turnLimit);
@@ -1864,6 +2060,8 @@ export class BridgeCore {
     effort?: ReasoningEffort;
     sendResult?: SendMessageResult;
     agyConversation?: TriggerAgyConversationResult;
+    agyWake?: AgyWakeResult;
+    delivery?: SendPeerMessageResult["delivery"];
     messageId?: string;
     handoffBrief: string;
   }> {
@@ -1924,7 +2122,7 @@ export class BridgeCore {
     }
 
     if (targetPlatform === "agy") {
-      // If a specific target AGY conversation is provided, route through the Peer Bus.
+      // If a specific target AGY conversation is provided, route through the Peer Bus (with live wake).
       if (opts.targetSession?.trim()) {
         const peerResult = await this.sendPeerMessage({
           fromSession: `${context.platform}:${context.sessionId}`,
@@ -1944,6 +2142,8 @@ export class BridgeCore {
           sourceSessionId: context.sessionId,
           targetPlatform: "agy",
           targetSessionId: peerResult.targetPeer.replace(/^agy:/, ""),
+          agyWake: peerResult.agyWake,
+          delivery: peerResult.delivery,
           messageId: peerResult.message.id,
           handoffBrief,
         };
@@ -1954,8 +2154,11 @@ export class BridgeCore {
           title: `[${actionLabel}] ${context.title}`,
           promptText: handoffBrief,
           tags: ["hoshi-flow", opts.action],
+          model: opts.model,
+          cwd: opts.cwd ?? context.cwd ?? undefined,
         },
         this.env,
+        this.manager.store,
       );
       return {
         ok: true,
@@ -2136,6 +2339,9 @@ export class BridgeCore {
       appServerPid: number | null;
       reverseHttpUrl: string | null;
       dataDir: string;
+      agyLsConnected: boolean;
+      agyLsSource: "env" | AgyLsRuntimeInfo["source"] | null;
+      agyLsAddress: string | null;
     };
   } {
     let ackedCount = 0;
@@ -2149,6 +2355,7 @@ export class BridgeCore {
       role: opts.role,
       limit: opts.limit ?? 50,
     });
+    const lsConn = resolveAgyLsConnection(this.env, this.manager.store);
     return {
       messages,
       lastSeq,
@@ -2161,6 +2368,9 @@ export class BridgeCore {
         appServerPid: this.manager.client.pid,
         reverseHttpUrl: this.options.getReverseHttpUrl?.() ?? null,
         dataDir: this.manager.store.dataDir,
+        agyLsConnected: lsConn !== null,
+        agyLsSource: lsConn?.source ?? null,
+        agyLsAddress: lsConn?.lsAddress ?? null,
       },
     };
   }
@@ -2188,6 +2398,7 @@ export class BridgeCore {
     this.manager.store.cleanupAllArchivedWorkflows();
     const agyConversations = await this.listAgyConversations({ limit: 15 }).catch(() => []);
     const state = this.manager.store.readState();
+    const lsConn = resolveAgyLsConnection(this.env, this.manager.store);
     return {
       generatedAt: new Date().toISOString(),
       bridgeStatus: {
@@ -2197,6 +2408,9 @@ export class BridgeCore {
         appServerPid: this.manager.client.pid,
         reverseHttpUrl: this.options.getReverseHttpUrl?.() ?? null,
         dataDir: this.manager.store.dataDir,
+        agyLsConnected: lsConn !== null,
+        agyLsSource: lsConn?.source === "env" ? "mcp_env" : (lsConn?.source ?? null),
+        agyLsAddress: lsConn?.lsAddress ?? null,
         lastError,
       },
       roleBindings: state.roleBindings,

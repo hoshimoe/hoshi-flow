@@ -9,6 +9,8 @@ import {
   listAgyConversations,
   readAgyConversationTranscript,
   resolveAgyConversationId,
+  resolveAgyLsConnection,
+  tryDeliverOfflineAgyPeerMessage,
 } from "../shared/agyConversations.js";
 import { StateStore, resolveSharedDataDir } from "../shared/stateStore.js";
 import type {
@@ -151,7 +153,8 @@ async function buildStandaloneDashboard(
   env: NodeJS.ProcessEnv,
 ): Promise<DashboardSnapshot> {
   const state = store.readState();
-  const agyConversations = await listAgyConversations({ limit: 15, env }).catch(() => []);
+  const agyConversations = await listAgyConversations({ limit: 15, env, store }).catch(() => []);
+  const lsConn = resolveAgyLsConnection(env, store);
   return {
     generatedAt: new Date().toISOString(),
     bridgeStatus: {
@@ -161,6 +164,9 @@ async function buildStandaloneDashboard(
       appServerPid: null,
       reverseHttpUrl: null,
       dataDir: store.dataDir,
+      agyLsConnected: lsConn !== null,
+      agyLsSource: lsConn?.source === "env" ? "mcp_env" : (lsConn?.source ?? null),
+      agyLsAddress: lsConn?.lsAddress ?? null,
       lastError: null,
     },
     roleBindings: state.roleBindings,
@@ -206,7 +212,7 @@ export function createClaudeDesktopMcpServer(options: ClaudeDesktopMcpOptions = 
   const server = new McpServer(
     {
       name: "hoshi-flow-claude",
-      version: "0.4.1",
+      version: "0.4.2",
     },
     {
       instructions: [
@@ -325,6 +331,37 @@ export function createClaudeDesktopMcpServer(options: ClaudeDesktopMcpOptions = 
           structuredContent: { ...live.result, mode: "live_http" },
         };
       }
+      const offlineAgy = await tryDeliverOfflineAgyPeerMessage(
+        store,
+        {
+          from: payload.from_session,
+          fromLabel: payload.from_label,
+          to: args.to.trim(),
+          kind: (args.kind as PeerMessageKind | undefined) ?? "message",
+          priority:
+            args.priority ?? (args.kind === "blocker" || args.kind === "task" ? "high" : "normal"),
+          title: args.title,
+          message: args.message,
+          workflowId: args.workflow_id,
+          taskId: args.task_id,
+          files: args.files,
+          artifacts: args.artifacts,
+          replyToId: args.reply_to_id,
+          requiresReply: args.requires_reply,
+          deliverLive: args.deliver_live,
+          cwd: args.cwd,
+          model: args.model,
+          fallbackMode: "standalone_store",
+        },
+        env,
+      );
+      if (offlineAgy) {
+        return {
+          content: [{ type: "text", text: JSON.stringify(offlineAgy, null, 2) }],
+          structuredContent: offlineAgy as unknown as Record<string, unknown>,
+        };
+      }
+
       const msg = store.appendPeerMessage({
         from: payload.from_session,
         fromLabel: payload.from_label,
@@ -340,6 +377,7 @@ export function createClaudeDesktopMcpServer(options: ClaudeDesktopMcpOptions = 
         artifacts: args.artifacts,
         replyToId: args.reply_to_id,
         requiresReply: args.requires_reply,
+        noAutoWake: args.deliver_live === false,
         deliveryStatus: "queued",
       });
       const fallback = {
@@ -772,6 +810,7 @@ export function createClaudeDesktopMcpServer(options: ClaudeDesktopMcpOptions = 
         limit: args.limit ?? 15,
         searchTerm: args.search_term,
         env,
+        store,
       });
       const result = { mode: "local_disk", conversations };
       return {
@@ -806,7 +845,7 @@ export function createClaudeDesktopMcpServer(options: ClaudeDesktopMcpOptions = 
       }
       const agyId = resolveAgyConversationId(args.session_ref, env);
       if (agyId) {
-        const packet = await readAgyConversationTranscript(agyId, args.turn_limit ?? 6, env);
+        const packet = await readAgyConversationTranscript(agyId, args.turn_limit ?? 6, env, store);
         return {
           content: [{ type: "text", text: packet.handoffSummaryText }],
           structuredContent: { ...packet, mode: "local_disk" } as unknown as Record<string, unknown>,

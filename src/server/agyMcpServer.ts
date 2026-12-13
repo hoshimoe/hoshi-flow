@@ -15,6 +15,7 @@ import type {
   PeerMessageKind,
   ReasoningEffort,
   ReviewTargetInput,
+  RuntimeEndpointInfo,
   SandboxMode,
   SendMode,
   SessionPlatform,
@@ -179,12 +180,12 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
   const server = new McpServer(
     {
       name: "hoshi-flow",
-      version: "0.4.1",
+      version: "0.4.2",
     },
     {
       instructions: [
         "Hoshi Flow 連接 Antigravity (AGY / Gemini)、OpenAI Codex App Server 與 Claude Desktop，支援跨 Agent 與同來源對話（AGY↔AGY、Codex↔Codex、Claude↔Claude、AGY↔Codex↔Claude）即時通訊、進度同步與多階段工作流編排。",
-        "核心流程：用 send_peer_message / get_peer_messages 在任意 AGY 對話（agy:<id>）、Codex 會話（codex:<id>/dev/review/test）、Claude Desktop（claude:desktop / claude:<id>）或 workflow:<id> 之間傳訊與同步進度（AGY 端透過生命週期 Hook 自動投遞）；用 create_workflow / get_workflow / dispatch_workflow_task / update_workflow_task 編排具相依性的多 Agent 工作流。",
+        "核心流程：用 send_peer_message / get_peer_messages 在任意 AGY 對話（agy:<id>）、Codex 會話（codex:<id>/dev/review/test）、Claude Desktop（claude:desktop / claude:<id>）或 workflow:<id> 之間傳訊與同步進度（AGY 端透過內建 Sidecar 立即自動喚醒閒置對話，並以生命週期 Hook 作為備援）；用 create_workflow / get_workflow / dispatch_workflow_task / update_workflow_task 編排具相依性的多 Agent 工作流。",
       ].join("\n"),
     },
   );
@@ -697,7 +698,7 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
         ackUpToSeq: args.ack_up_to_seq,
       });
       const summary = [
-        `Bridge 狀態：Codex=${result.runtime.connected ? "已連線" : "待命"} (${result.runtime.codexVersion ?? "-"}) · 反向 HTTP MCP=${result.runtime.reverseHttpUrl ?? "-"}`,
+        `Bridge 狀態：Codex=${result.runtime.connected ? "已連線" : "待命"} (${result.runtime.codexVersion ?? "-"}) · 反向 HTTP MCP=${result.runtime.reverseHttpUrl ?? "-"} · AGY LS=${result.runtime.agyLsConnected ? `已就緒(${result.runtime.agyLsSource ?? "env"})` : "未同步"}`,
         `待處理請求：${result.pendingRequests.length} · 本次取得訊息：${result.messages.length} 則（lastSeq=${result.lastSeq}）`,
         ...result.messages.slice(-10).map(
           (m) => `- #${m.seq} [${m.direction}/${m.kind}] ${m.title}: ${m.message.slice(0, 160)}`,
@@ -716,7 +717,7 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
     {
       title: "跨對話／同來源傳訊與派發任務",
       description:
-        "向任意同來源或跨平台會話傳送訊息、進度同步、阻塞回報、回覆或任務派發：支援 AGY↔AGY（agy:<id> / new:agy）、Codex↔Codex（codex:<id> / dev / review / test / new:codex）、Claude Desktop（claude:desktop / claude:<id>）、工作流頻道（workflow:<wfId>）與全體廣播（broadcast）。對既有 AGY 對話投遞後，將由 Hoshi Flow 生命週期 Hook 自動注入對方對話。",
+        "向任意同來源或跨平台會話傳送訊息、進度同步、阻塞回報、回覆或任務派發：支援 AGY↔AGY（agy:<id> / new:agy）、Codex↔Codex（codex:<id> / dev / review / test / new:codex）、Claude Desktop（claude:desktop / claude:<id>）、工作流頻道（workflow:<wfId>）與全體廣播（broadcast）。對既有 AGY 對話投遞時，若本機 Antigravity LS / Sidecar 就緒會立即喚醒目標對話，否則排入佇列由生命週期 Hook 自動注入。",
       inputSchema: {
         to: z
           .string()
@@ -744,8 +745,8 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
         deliver_live: z
           .boolean()
           .optional()
-          .describe("目標為 Codex 時是否立即啟動／引導回合（預設 true）；false 僅入佇列"),
-        cwd: z.string().optional().describe("目標為 Codex 時的工作目錄覆寫"),
+          .describe("是否立即喚醒／派發目標會話（預設 true，適用於 Codex 與既有 AGY 對話）；false 僅入佇列"),
+        cwd: z.string().optional().describe("目標為 Codex 或 new:agy 時的工作目錄覆寫"),
         model: z.string().optional().describe("目標為 Codex/new:agy 時的模型覆寫（支援 6astra 等簡寫）"),
         effort: EFFORT_ENUM.optional().describe("目標為 Codex 時的推理強度覆寫"),
         sandbox: SANDBOX_ENUM.optional().describe("目標為 Codex 時的沙盒覆寫"),
@@ -1130,9 +1131,73 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
   return server;
 }
 
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === "EPERM";
+  }
+}
+
+async function probeReverseHttpHealth(mcpUrl: string, timeoutMs = 1500): Promise<boolean> {
+  const healthUrl = mcpUrl.replace(/\/mcp\/?$/, "/healthz");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref();
+  try {
+    const resp = await fetch(healthUrl, { signal: controller.signal });
+    return resp.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function reconcileBridgeRuntimeInfo(
+  store: StateStore,
+  selfInfo: RuntimeEndpointInfo,
+  opts: { isPrimaryPort?: boolean; healthTimeoutMs?: number } = {},
+): Promise<boolean> {
+  const current = store.readRuntimeInfo();
+  if (!current) {
+    store.writeRuntimeInfo(selfInfo);
+    return true;
+  }
+  if (current.pid === selfInfo.pid) {
+    if (
+      current.url !== selfInfo.url ||
+      current.port !== selfInfo.port ||
+      current.token !== selfInfo.token
+    ) {
+      store.writeRuntimeInfo(selfInfo);
+      return true;
+    }
+    return false;
+  }
+
+  const alive =
+    isProcessAlive(current.pid) &&
+    (await probeReverseHttpHealth(current.url, opts.healthTimeoutMs ?? 1500));
+  if (!alive || opts.isPrimaryPort) {
+    store.writeRuntimeInfo(selfInfo);
+    return true;
+  }
+  return false;
+}
+
 export async function runAgyBridgeServer(): Promise<void> {
   const dataDir = resolveSharedDataDir();
   const store = new StateStore(dataDir);
+  store.syncAgyLsRuntimeFromEnv(process.env, {
+    source: "mcp_env",
+    cwd: process.cwd(),
+    pid: process.pid,
+  });
   const client = new CodexAppServerClient();
   const defaultCwd =
     process.env.HOSHI_FLOW_DEFAULT_CWD?.trim() ||
@@ -1149,8 +1214,9 @@ export async function runAgyBridgeServer(): Promise<void> {
     process.env.HOSHI_FLOW_HTTP_PORT || process.env.CODEX_BRIDGE_HTTP_PORT || "47835",
     10,
   );
+  const preferredPort = Number.isFinite(configuredPort) ? configuredPort : 47835;
   reverseHttp = new CodexReverseHttpServer(core, {
-    port: Number.isFinite(configuredPort) ? configuredPort : 47835,
+    port: preferredPort,
   });
 
   const httpInfo = await reverseHttp.start();
@@ -1165,7 +1231,7 @@ export async function runAgyBridgeServer(): Promise<void> {
     client.lastError = err instanceof Error ? err.message : String(err);
   }
 
-  store.writeRuntimeInfo({
+  const selfRuntimeInfo: RuntimeEndpointInfo = {
     url: httpInfo.url,
     port: httpInfo.port,
     token: httpInfo.token,
@@ -1174,7 +1240,15 @@ export async function runAgyBridgeServer(): Promise<void> {
     codexBinary,
     codexVersion,
     dataDir,
-  });
+  };
+  const isPrimaryPort = preferredPort > 0 && httpInfo.port === preferredPort;
+  await reconcileBridgeRuntimeInfo(store, selfRuntimeInfo, { isPrimaryPort });
+
+  // Periodically self-heal runtime.json if another instance exited or the file disappeared.
+  const runtimeReconcileTimer = setInterval(() => {
+    void reconcileBridgeRuntimeInfo(store, selfRuntimeInfo, { isPrimaryPort }).catch(() => undefined);
+  }, 5_000);
+  runtimeReconcileTimer.unref();
 
   const mcpServer = createAgyMcpServer({ core });
   const transport = new StdioServerTransport();
@@ -1184,6 +1258,7 @@ export async function runAgyBridgeServer(): Promise<void> {
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearInterval(runtimeReconcileTimer);
     store.clearRuntimeInfoIfOwned(process.pid);
     await Promise.allSettled([
       reverseHttp?.close(),

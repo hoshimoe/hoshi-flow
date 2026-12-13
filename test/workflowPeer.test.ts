@@ -146,7 +146,7 @@ function createTestCore(): { dir: string; store: StateStore; manager: CodexSessi
       }),
   });
   const manager = new CodexSessionManager(client, store, dir);
-  const core = new BridgeCore(manager);
+  const core = new BridgeCore(manager, { env: {} });
   return { dir, store, manager, core };
 }
 

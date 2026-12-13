@@ -235,6 +235,28 @@ export interface RuntimeEndpointInfo {
   dataDir: string;
 }
 
+export interface AgyLsRuntimeInfo {
+  lsAddress: string;
+  csrfToken: string;
+  agentapiExe?: string;
+  appDataDir?: string;
+  defaultProjectId?: string;
+  workspaceProjectIds?: Record<string, string>;
+  sidecarUrl?: string;
+  sidecarToken?: string;
+  source: "hook" | "sidecar" | "mcp_env" | "shell_sync";
+  pid?: number;
+  updatedAt: string;
+}
+
+export interface AgyWakeResult {
+  woken: boolean;
+  conversationId: string;
+  method?: "sidecar" | "agentapi";
+  reason?: "missing_ls_runtime" | "stale_ls_runtime" | "agentapi_missing" | "rpc_error";
+  error?: string;
+}
+
 export type PeerMessageKind =
   | "message"
   | "task"
@@ -277,6 +299,7 @@ export interface PeerMessage {
   artifacts?: string[];
   replyToId?: string;
   requiresReply?: boolean;
+  noAutoWake?: boolean;
   deliveryStatus: PeerDeliveryStatus;
   deliveredAt?: string;
   readAt?: string;
@@ -374,6 +397,9 @@ export interface DashboardSnapshot {
     appServerPid: number | null;
     reverseHttpUrl: string | null;
     dataDir: string;
+    agyLsConnected?: boolean;
+    agyLsSource?: AgyLsRuntimeInfo["source"] | null;
+    agyLsAddress?: string | null;
     lastError?: string | null;
   };
   roleBindings: Partial<Record<SessionRole, string>>;

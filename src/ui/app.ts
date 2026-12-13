@@ -73,7 +73,7 @@ const TAB_ICONS: Record<ActiveTab, IconName> = {
 
 const FALLBACK_EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh"];
 
-const app = new App({ name: "hoshi-flow-ui", version: "0.4.1" }, {});
+const app = new App({ name: "hoshi-flow-ui", version: "0.4.2" }, {});
 
 let currentLocale: UiLocale = detectInitialLocale();
 let localeUserOverride = false;

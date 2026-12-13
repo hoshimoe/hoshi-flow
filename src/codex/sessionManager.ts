@@ -209,7 +209,7 @@ export const BRIDGE_DYNAMIC_TOOLS: DynamicToolFunctionSpec[] = [
         files: { type: "array", items: { type: "string" } },
         reply_to_id: { type: "string" },
         requires_reply: { type: "boolean" },
-        deliver_live: { type: "boolean", description: "For Codex targets, immediately dispatch/steer turn (default true)." },
+        deliver_live: { type: "boolean", description: "For Codex or existing AGY targets, immediately wake/dispatch/steer the target session (default true)." },
         model: { type: "string" },
         effort: { type: "string", enum: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] },
       },
@@ -1105,21 +1105,26 @@ export class CodexSessionManager extends EventEmitter {
 
     let agyConversation: { created: boolean; conversationId?: string; error?: string } | undefined;
     if (input.triggerAgyConversation) {
-      agyConversation = await triggerAgyConversation({
-        title: `[Codex ${resolvedRole ? getRoleLabel(resolvedRole) : "回報"}] ${input.title}`,
-        promptText: [
-          `收到來自 Codex 的主動回報（${msg.kind}）：`,
-          `標題：${input.title}`,
-          input.fromSessionId ? `Codex 會話 ID：${input.fromSessionId}` : "",
-          input.files?.length ? `相關檔案：${input.files.join(", ")}` : "",
-          "",
-          input.message,
-          input.suggestedNextAction ? `\n建議下一步：${input.suggestedNextAction}` : "",
-        ]
-          .filter(Boolean)
-          .join("\n"),
-        tags: ["hoshi-flow", resolvedRole ?? "general"],
-      });
+      agyConversation = await triggerAgyConversation(
+        {
+          title: `[Codex ${resolvedRole ? getRoleLabel(resolvedRole) : "回報"}] ${input.title}`,
+          promptText: [
+            `收到來自 Codex 的主動回報（${msg.kind}）：`,
+            `標題：${input.title}`,
+            input.fromSessionId ? `Codex 會話 ID：${input.fromSessionId}` : "",
+            input.files?.length ? `相關檔案：${input.files.join(", ")}` : "",
+            "",
+            input.message,
+            input.suggestedNextAction ? `\n建議下一步：${input.suggestedNextAction}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n"),
+          tags: ["hoshi-flow", resolvedRole ?? "general"],
+          cwd: this.defaultCwd,
+        },
+        process.env,
+        this.store,
+      );
     }
 
     return {

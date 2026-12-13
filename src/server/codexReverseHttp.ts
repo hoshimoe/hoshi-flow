@@ -711,7 +711,7 @@ export class CodexReverseHttpServer {
 
         const mcpServer = new McpServer({
           name: "hoshi-flow-reverse",
-          version: "0.4.1",
+          version: "0.4.2",
         });
         registerCodexReverseTools(mcpServer, this.core);
 

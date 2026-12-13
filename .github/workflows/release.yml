@@ -61,7 +61,7 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Build all server, hook, and UI bundles
+      - name: Build all server, hook, sidecar, and UI bundles
         run: npm run build
 
       - name: Run full test suite
@@ -86,7 +86,7 @@ jobs:
           | Client | Asset | Install |
           |---|---|---|
           | **Claude Desktop** | \`hoshi-flow-v${VER}-claude-desktop.mcpb\` | Double-click the \`.mcpb\` file or install via Claude Desktop Settings → Extensions (1-click, includes embedded MCP App UI) |
-          | **Antigravity (AGY)** | \`hoshi-flow-v${VER}-antigravity-plugin.zip\` | Extract \`hoshi-flow/\` into \`~/.gemini/config/plugins/\` (includes MCP App Server + \`hooks.json\` automatic AGY↔AGY delivery) |
+          | **Antigravity (AGY)** | \`hoshi-flow-v${VER}-antigravity-plugin.zip\` | Extract \`hoshi-flow/\` into \`~/.gemini/config/plugins/\` (includes MCP App Server, \`sidecars/peer-bus\` automatic AGY wake/spawn, and \`hooks.json\` fallback) |
           | **OpenAI Codex (Desktop / CLI)** | \`hoshi-flow-v${VER}-codex-plugin.zip\` | Extract and run \`node install-codex-plugin.mjs\` to register \`hoshi-flow@hoshimoe-local\` |
           | **Checksums** | \`SHA256SUMS.txt\` | Verify integrity with \`sha256sum -c SHA256SUMS.txt\` |
 

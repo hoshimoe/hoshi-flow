@@ -30,6 +30,7 @@ function ensureBuildArtifacts() {
     path.join(distDir, "hoshi-flow-codex-mcp.mjs"),
     path.join(distDir, "hoshi-flow-claude-mcp.mjs"),
     path.join(distDir, "hoshi-flow-hook.mjs"),
+    path.join(distDir, "hoshi-flow-sidecar.mjs"),
     path.join(distDir, "ui", "app.html"),
   ];
   for (const file of required) {
@@ -160,6 +161,18 @@ function installAgyPlugin() {
     },
   };
 
+  const sidecarConfig = {
+    display_name: "Hoshi Flow Peer Bus Wake Daemon",
+    description:
+      "Keeps Hoshi Flow connected to Antigravity's local agentapi / ConversationService so Codex, Claude Desktop, and sibling AGY conversations can automatically wake existing AGY conversations and spawn new AGY conversations.",
+    command: "node",
+    args: ["../../dist/hoshi-flow-sidecar.mjs"],
+    restart_policy: "always",
+    env: {
+      HOSHI_FLOW_DATA_DIR: sharedDataDir,
+    },
+  };
+
   const agySkill = `---
 name: hoshi-flow
 description: Orchestrate cross-agent and same-origin (AGY↔AGY, Codex↔Codex, AGY↔Codex) messaging, progress sync, and multi-stage workflows via the Hoshi Flow MCP App Server. Use when sending peer messages between AGY conversations, running stateful multi-agent workflows, delegating dev/review/test tasks to Codex, handing off by session ID, archiving sessions, or configuring model/effort defaults.
@@ -167,21 +180,21 @@ description: Orchestrate cross-agent and same-origin (AGY↔AGY, Codex↔Codex, 
 
 # Hoshi Flow 跨 Agent 與同來源工作流編排指南
 
-透過 \`hoshi-flow_flow\` MCP Server 與 Antigravity 生命週期 Hook，Hoshi Flow 提供兩大核心能力：**同來源／跨平台同儕通訊匯流排（Peer Bus）**與**有狀態多 Agent 工作流引擎（Workflow Engine）**。
+透過 \`hoshi-flow_flow\` MCP Server、Antigravity 生命週期 Hook 與可選 Sidecar（\`hoshi-flow/peer-bus\`），Hoshi Flow 提供兩大核心能力：**同來源／跨平台同儕通訊匯流排（Peer Bus）**與**有狀態多 Agent 工作流引擎（Workflow Engine）**。
 
-## 1. 同來源對話互傳訊息（AGY ↔ AGY、Codex ↔ Codex、AGY ↔ Codex）
+## 1. 同來源對話互傳訊息與自動喚醒（AGY ↔ AGY、Codex ↔ Codex、AGY ↔ Codex）
 
-- Antigravity 原生不支援兩個 AGY 對話直接互傳訊息；Hoshi Flow 透過 \`send_peer_message\` / \`get_peer_messages\` 與內建生命週期 Hook（\`SessionStart\` / \`PreInvocation\` / \`Stop\`）補齊此能力：
-  - \`SessionStart\` 會自動註冊目前對話為 \`agy:<conversationId>\` 並告知自身 ID。
-  - 呼叫 \`send_peer_message(from_session="agy:<self>", to="agy:<target>", kind="message"|"task"|"progress"|"sync"|"blocker"|"reply", title, message)\` 即可向另一個 AGY 對話傳訊或派發任務。
-  - 目標 AGY 對話會在下一次 \`PreInvocation\` 或回合結束（高優先／任務訊號於 \`Stop\` 觸發一次續跑）自動收到注入訊息，亦可隨時呼叫 \`get_peer_messages(session_ref="agy:<self>", wait_seconds=...)\` 主動拉取或等待。
-  - 亦支援目標為 \`codex:<id>\`、\`dev\` / \`review\` / \`test\`、\`new:codex\`、\`new:agy\`、\`workflow:<wfId>\` 與 \`broadcast\`。
+- \`SessionStart\` 會自動註冊目前對話為 \`agy:<conversationId>\` 並告知自身 ID。
+- 呼叫 \`send_peer_message(from_session="agy:<self>", to="agy:<target>", kind="message"|"task"|"progress"|"sync"|"blocker"|"reply", title, message)\` 即可向另一個 AGY 對話傳訊或派發任務：
+  - 若本機 Antigravity LS 連線已就緒（啟用內建 Sidecar \`hoshi-flow/peer-bus\`，或於 Antigravity shell 執行一次 \`node ~/.gemini/config/plugins/hoshi-flow/dist/hoshi-flow-hook.mjs --sync-ls-env\`），投遞至既有 \`agy:<id>\` 會透過 \`agentapi send-message\` **立即自動喚醒閒置的 AGY 對話**，投遞至 \`new:agy\` 會自動建立並啟動新 AGY 對話。
+  - 若 LS 尚未同步，訊息仍會排入佇列並由 \`SessionStart\` / \`PreInvocation\` / \`Stop\` Hook 於下一次呼叫時自動注入，亦可隨時呼叫 \`get_peer_messages(session_ref="agy:<self>", wait_seconds=...)\` 主動拉取或等待。
+- 亦支援目標為 \`codex:<id>\`、\`dev\` / \`review\` / \`test\`、\`new:codex\`、\`new:agy\`、\`workflow:<wfId>\` 與 \`broadcast\`。
 
 ## 2. 有狀態多 Agent 工作流（Workflow Engine）
 
 - \`create_workflow(title, goal, template="feature_dev"|"bugfix"|"parallel_review"|"custom", owner="agy:<self>", cwd, tasks?)\`：建立具階段與相依性（\`depends_on\`）的工作流。
 - \`dispatch_workflow_task(workflow_id, task_id, target?, model?, effort?, instructions?)\`：檢查上游相依性皆已 \`done\` 後，自動組裝目標、上游成果摘要與檔案清單派發給 Codex 角色會話或 AGY 對話。
-- \`update_workflow_task(workflow_id, task_id, status, progress_pct?, result_summary?, files?)\`：回報任務進度／成果，系統會自動向工作流頻道廣播、通知 \`owner\`，並即時通知新解除阻塞的下游任務負責人。
+- \`update_workflow_task(workflow_id, task_id, status, progress_pct?, result_summary?, files?)\`：回報任務進度／成果，系統會自動向工作流頻道廣播、通知 \`owner\`（AGY 端若 LS 就緒會自動喚醒），並即時通知新解除阻塞的下游任務負責人。
 - \`get_workflow(workflow_id?)\`：檢視工作流總進度、可派發任務（\`readyTaskIds\`）與近期同步訊息。
 
 ## 3. Codex 角色會話與模型／Effort 預設
@@ -209,6 +222,10 @@ description: Orchestrate cross-agent and same-origin (AGY↔AGY, Codex↔Codex, 
   writeText(path.join(agyPluginDir, "plugin.json"), JSON.stringify(pluginJson, null, 2));
   writeText(path.join(agyPluginDir, "mcp_config.json"), JSON.stringify(mcpConfig, null, 2));
   writeText(path.join(agyPluginDir, "hooks.json"), JSON.stringify(hooksConfig, null, 2));
+  writeText(
+    path.join(agyPluginDir, "sidecars", "peer-bus", "sidecar.json"),
+    JSON.stringify(sidecarConfig, null, 2),
+  );
   writeText(path.join(agyPluginDir, "assets", "logo.svg"), LOGO_SVG);
   writeText(path.join(agyPluginDir, "skills", "hoshi-flow", "SKILL.md"), agySkill);
   writeText(path.join(agyPluginDir, "rules", "AGENTS.md"), agyRule);
@@ -219,6 +236,10 @@ description: Orchestrate cross-agent and same-origin (AGY↔AGY, Codex↔Codex, 
   copyFile(
     path.join(distDir, "hoshi-flow-hook.mjs"),
     path.join(agyPluginDir, "dist", "hoshi-flow-hook.mjs"),
+  );
+  copyFile(
+    path.join(distDir, "hoshi-flow-sidecar.mjs"),
+    path.join(agyPluginDir, "dist", "hoshi-flow-sidecar.mjs"),
   );
   copyFile(
     path.join(distDir, "ui", "app.html"),

@@ -57,7 +57,7 @@ describe("MCP Protocol & Reverse Streamable HTTP / Stdio", () => {
         }),
     });
     const manager = new CodexSessionManager(client, store);
-    const core = new BridgeCore(manager);
+    const core = new BridgeCore(manager, { env: {} });
     const agyServer = createAgyMcpServer({ core });
 
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -135,7 +135,7 @@ describe("MCP Protocol & Reverse Streamable HTTP / Stdio", () => {
         }),
     });
     const manager = new CodexSessionManager(client, store);
-    const core = new BridgeCore(manager);
+    const core = new BridgeCore(manager, { env: {} });
     const httpServer = new CodexReverseHttpServer(core, { port: 0 });
     const started = await httpServer.start();
 
@@ -208,7 +208,7 @@ describe("MCP Protocol & Reverse Streamable HTTP / Stdio", () => {
         dataDir: dir,
       });
 
-      const reverseStdio = createCodexReverseStdioServer(dir);
+      const reverseStdio = createCodexReverseStdioServer(dir, {});
       const [cT, sT] = InMemoryTransport.createLinkedPair();
       const stdioClient = new Client({ name: "codex-stdio-client", version: "0.1.0" });
       await Promise.all([reverseStdio.connect(sT), stdioClient.connect(cT)]);
@@ -277,7 +277,7 @@ describe("MCP Protocol & Reverse Streamable HTTP / Stdio", () => {
         new JsonRpcStdioTransport({ command: process.execPath, args: ["-e", TINY_MOCK_CODEX] }),
     });
     const manager = new CodexSessionManager(client, store);
-    const core = new BridgeCore(manager);
+    const core = new BridgeCore(manager, { env: {} });
     expect(() => new CodexReverseHttpServer(core, { host: "0.0.0.0", port: 0 })).toThrow(/loopback/i);
   });
 });

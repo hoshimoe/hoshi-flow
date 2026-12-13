@@ -6,6 +6,8 @@ import {
   listAgyConversations,
   readAgyConversationTranscript,
   resolveAgyConversationId,
+  triggerAgyConversation,
+  tryDeliverOfflineAgyPeerMessage,
 } from "../shared/agyConversations.js";
 import { StateStore, resolveSharedDataDir } from "../shared/stateStore.js";
 import type {
@@ -104,11 +106,14 @@ async function forwardToLiveBridge(
   }
 }
 
-export function createCodexReverseStdioServer(dataDir?: string): McpServer {
-  const store = new StateStore(dataDir ?? resolveSharedDataDir());
+export function createCodexReverseStdioServer(
+  dataDir?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): McpServer {
+  const store = new StateStore(dataDir ?? resolveSharedDataDir(env));
   const server = new McpServer({
     name: "hoshi-flow-reverse",
-    version: "0.4.1",
+    version: "0.4.2",
   });
 
   server.registerTool(
@@ -148,11 +153,34 @@ export function createCodexReverseStdioServer(dataDir?: string): McpServer {
         files: args.files,
         suggestedNextAction: args.suggested_next_action,
       });
+      let agyConversation: Record<string, unknown> | undefined;
+      if (args.trigger_agy_conversation) {
+        agyConversation = (await triggerAgyConversation(
+          {
+            title: `[Codex ${args.role ?? "回報"}] ${args.title}`,
+            promptText: [
+              `收到來自 Codex 的主動回報（${msg.kind}）：`,
+              `標題：${args.title}`,
+              args.from_session ? `Codex 會話 ID：${args.from_session}` : "",
+              args.files?.length ? `相關檔案：${args.files.join(", ")}` : "",
+              "",
+              args.message,
+              args.suggested_next_action ? `\n建議下一步：${args.suggested_next_action}` : "",
+            ]
+              .filter(Boolean)
+              .join("\n"),
+            tags: ["hoshi-flow", args.role ?? "general"],
+          },
+          env,
+          store,
+        )) as unknown as Record<string, unknown>;
+      }
       const fallbackResult = {
         ok: true,
-        mode: "offline_queued",
+        mode: agyConversation?.created ? "direct_agy_ls" : "offline_queued",
         messageId: msg.id,
         seq: msg.seq,
+        ...(agyConversation ? { agyConversation } : {}),
         note: `AGY bridge currently offline (${live.reason}); message persisted to shared inbox.`,
       };
       return {
@@ -343,6 +371,8 @@ export function createCodexReverseStdioServer(dataDir?: string): McpServer {
       const conversations = await listAgyConversations({
         limit: args.limit ?? 15,
         searchTerm: args.search_term,
+        env,
+        store,
       });
       const result = { mode: "local_disk", conversations };
       return {
@@ -377,9 +407,9 @@ export function createCodexReverseStdioServer(dataDir?: string): McpServer {
       }
 
       // Offline fallback: read AGY conversation directly from ~/.gemini/antigravity/brain/<id>.
-      const agyId = resolveAgyConversationId(args.session_ref);
+      const agyId = resolveAgyConversationId(args.session_ref, env);
       if (agyId) {
-        const packet = await readAgyConversationTranscript(agyId, args.turn_limit ?? 6);
+        const packet = await readAgyConversationTranscript(agyId, args.turn_limit ?? 6, env, store);
         return {
           content: [{ type: "text", text: packet.handoffSummaryText }],
           structuredContent: { ...packet, mode: "local_disk" } as unknown as Record<string, unknown>,
@@ -529,6 +559,37 @@ export function createCodexReverseStdioServer(dataDir?: string): McpServer {
           structuredContent: { ...live.result, mode: "live_http" },
         };
       }
+      const offlineAgy = await tryDeliverOfflineAgyPeerMessage(
+        store,
+        {
+          from: args.from_session?.trim() || "codex:unknown",
+          fromLabel: args.from_label,
+          to: args.to.trim(),
+          kind: (args.kind as PeerMessageKind | undefined) ?? "message",
+          priority:
+            args.priority ?? (args.kind === "blocker" || args.kind === "task" ? "high" : "normal"),
+          title: args.title,
+          message: args.message,
+          workflowId: args.workflow_id,
+          taskId: args.task_id,
+          files: args.files,
+          artifacts: args.artifacts,
+          replyToId: args.reply_to_id,
+          requiresReply: args.requires_reply,
+          deliverLive: args.deliver_live,
+          cwd: args.cwd,
+          model: args.model,
+          fallbackMode: "offline_queued",
+        },
+        env,
+      );
+      if (offlineAgy) {
+        return {
+          content: [{ type: "text", text: JSON.stringify(offlineAgy, null, 2) }],
+          structuredContent: offlineAgy as unknown as Record<string, unknown>,
+        };
+      }
+
       const msg = store.appendPeerMessage({
         from: args.from_session?.trim() || "codex:unknown",
         fromLabel: args.from_label,
@@ -543,6 +604,7 @@ export function createCodexReverseStdioServer(dataDir?: string): McpServer {
         artifacts: args.artifacts,
         replyToId: args.reply_to_id,
         requiresReply: args.requires_reply,
+        noAutoWake: args.deliver_live === false,
         deliveryStatus: "queued",
       });
       const fallback = {

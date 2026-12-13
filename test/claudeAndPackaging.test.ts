@@ -77,7 +77,7 @@ describe("Claude Desktop Peer Bus, MCP App Server & Release Packaging", () => {
         new JsonRpcStdioTransport({ command: process.execPath, args: ["-e", TINY_MOCK_CODEX] }),
     });
     const manager = new CodexSessionManager(client, store, dir);
-    const core = new BridgeCore(manager);
+    const core = new BridgeCore(manager, { env: {} });
 
     try {
       const sent = await core.sendPeerMessage({
@@ -129,6 +129,7 @@ describe("Claude Desktop Peer Bus, MCP App Server & Release Packaging", () => {
       dataDir: dir,
       peerId: "claude:architect",
       peerTitle: "Claude Architect",
+      env: {},
     });
     const [cT, sT] = InMemoryTransport.createLinkedPair();
     const mcpClient = new Client({ name: "claude-desktop-test", version: "0.4.0" });
@@ -182,7 +183,7 @@ describe("Claude Desktop Peer Bus, MCP App Server & Release Packaging", () => {
           new JsonRpcStdioTransport({ command: process.execPath, args: ["-e", TINY_MOCK_CODEX] }),
       });
       const manager = new CodexSessionManager(codexClient, store, dir);
-      const core = new BridgeCore(manager);
+      const core = new BridgeCore(manager, { env: {} });
       const httpServer = new CodexReverseHttpServer(core, { port: 0 });
       const started = await httpServer.start();
       try {
@@ -247,14 +248,19 @@ describe("Claude Desktop Peer Bus, MCP App Server & Release Packaging", () => {
     expect(manifest.version).toBe(pkg.version);
     expect((manifest.server as Record<string, unknown>)?.type).toBe("node");
 
-    // 2. Validate Antigravity .zip has portable hooks.json & mcp_config.json with zero home-dir leaks
+    // 2. Validate Antigravity .zip has portable hooks.json, sidecar.json & mcp_config.json with zero home-dir leaks
     const agyEntries = readZipEntries(agyZip);
     expect(agyEntries.has("hoshi-flow/plugin.json")).toBe(true);
     expect(agyEntries.has("hoshi-flow/hooks.json")).toBe(true);
     expect(agyEntries.has("hoshi-flow/dist/hoshi-flow-hook.mjs")).toBe(true);
+    expect(agyEntries.has("hoshi-flow/dist/hoshi-flow-sidecar.mjs")).toBe(true);
+    expect(agyEntries.has("hoshi-flow/sidecars/peer-bus/sidecar.json")).toBe(true);
     const agyMcpText = agyEntries.get("hoshi-flow/mcp_config.json")!.toString("utf8");
     expect(agyMcpText).toContain("${PLUGIN_ROOT}");
     expect(agyMcpText).not.toMatch(/C:\\Users|\/Users\/|\/home\//i);
+    const agySidecarText = agyEntries.get("hoshi-flow/sidecars/peer-bus/sidecar.json")!.toString("utf8");
+    expect(agySidecarText).toContain("hoshi-flow-sidecar.mjs");
+    expect(agySidecarText).not.toMatch(/C:\\Users|\/Users\/|\/home\//i);
 
     // 3. Validate Codex .zip structure
     const codexEntries = readZipEntries(codexZip);

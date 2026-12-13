@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type {
+  AgyLsRuntimeInfo,
   BridgeMessage,
   BridgeMessageDirection,
   BridgeMessageKind,
@@ -119,6 +120,7 @@ export interface AddPeerMessageInput {
   artifacts?: string[];
   replyToId?: string;
   requiresReply?: boolean;
+  noAutoWake?: boolean;
   deliveryStatus?: PeerDeliveryStatus;
   deliveredTo?: string[];
 }
@@ -127,12 +129,14 @@ export class StateStore {
   public readonly dataDir: string;
   private readonly statePath: string;
   private readonly runtimePath: string;
+  private readonly agyLsRuntimePath: string;
   private readonly lockPath: string;
 
   constructor(dataDir?: string) {
     this.dataDir = dataDir ?? resolveSharedDataDir();
     this.statePath = path.join(this.dataDir, "state.json");
     this.runtimePath = path.join(this.dataDir, "runtime.json");
+    this.agyLsRuntimePath = path.join(this.dataDir, "agy-ls.json");
     this.lockPath = path.join(this.dataDir, "state.lock");
     fs.mkdirSync(this.dataDir, { recursive: true });
   }
@@ -629,6 +633,7 @@ export class StateStore {
         artifacts: input.artifacts,
         replyToId: input.replyToId,
         requiresReply: input.requiresReply,
+        noAutoWake: input.noAutoWake || undefined,
         deliveryStatus: status,
         deliveredAt: status === "delivered_live" || status === "delivered_hook" ? now : undefined,
         deliveredTo: input.deliveredTo ? [...input.deliveredTo] : undefined,
@@ -756,6 +761,46 @@ export class StateStore {
     });
   }
 
+  public claimPeerMessageForLiveWake(messageId: string, targetPeer: string): PeerMessage | null {
+    return this.mutateState((state) => {
+      const msg = state.peerMessages.find((m) => m.id === messageId);
+      if (!msg) return null;
+      if (msg.deliveryStatus !== "queued") return null;
+      if (Array.isArray(msg.deliveredTo) && msg.deliveredTo.includes(targetPeer)) return null;
+      const now = new Date().toISOString();
+      msg.deliveryStatus = "delivered_live";
+      msg.deliveredAt = now;
+      msg.deliveredTo = Array.from(new Set([...(msg.deliveredTo ?? []), targetPeer]));
+      return { ...msg };
+    });
+  }
+
+  public updatePeerMessageDelivery(
+    messageId: string,
+    patch: {
+      deliveryStatus: PeerDeliveryStatus;
+      deliveredTo?: string[] | null;
+      deliveredAt?: string | null;
+    },
+  ): PeerMessage | undefined {
+    return this.mutateState((state) => {
+      const msg = state.peerMessages.find((m) => m.id === messageId);
+      if (!msg) return undefined;
+      msg.deliveryStatus = patch.deliveryStatus;
+      if (patch.deliveredTo === null) {
+        delete msg.deliveredTo;
+      } else if (patch.deliveredTo !== undefined) {
+        msg.deliveredTo = patch.deliveredTo.length > 0 ? [...patch.deliveredTo] : undefined;
+      }
+      if (patch.deliveredAt === null) {
+        delete msg.deliveredAt;
+      } else if (patch.deliveredAt !== undefined) {
+        msg.deliveredAt = patch.deliveredAt;
+      }
+      return { ...msg };
+    });
+  }
+
   public saveWorkflow(workflow: WorkflowRun): WorkflowRun {
     return this.mutateState((state) => {
       state.workflows[workflow.workflowId] = workflow;
@@ -880,4 +925,155 @@ export class StateStore {
       }
     });
   }
+
+  public readAgyLsRuntime(): AgyLsRuntimeInfo | null {
+    try {
+      if (!fs.existsSync(this.agyLsRuntimePath)) return null;
+      const raw = fs.readFileSync(this.agyLsRuntimePath, "utf8");
+      const parsed = JSON.parse(raw) as Partial<AgyLsRuntimeInfo>;
+      if (!parsed.lsAddress || !parsed.csrfToken) {
+        return null;
+      }
+      return parsed as AgyLsRuntimeInfo;
+    } catch {
+      return null;
+    }
+  }
+
+  public writeAgyLsRuntime(
+    input: Omit<AgyLsRuntimeInfo, "updatedAt"> & { updatedAt?: string },
+  ): AgyLsRuntimeInfo {
+    return this.withLock(() => {
+      const existing = this.readAgyLsRuntime();
+      const mergedMap: Record<string, string> = {
+        ...(existing?.workspaceProjectIds ?? {}),
+        ...(input.workspaceProjectIds ?? {}),
+      };
+      const mapEntries = Object.entries(mergedMap);
+      const trimmedMap =
+        mapEntries.length > 50
+          ? Object.fromEntries(mapEntries.slice(-50))
+          : mapEntries.length > 0
+            ? mergedMap
+            : undefined;
+
+      const sameEndpoint = Boolean(existing && existing.lsAddress === input.lsAddress.trim());
+      const next: AgyLsRuntimeInfo = {
+        lsAddress: input.lsAddress.trim(),
+        csrfToken: input.csrfToken.trim(),
+        agentapiExe: input.agentapiExe?.trim() || existing?.agentapiExe,
+        appDataDir: input.appDataDir?.trim() || existing?.appDataDir,
+        defaultProjectId: input.defaultProjectId?.trim() || existing?.defaultProjectId,
+        workspaceProjectIds: trimmedMap,
+        sidecarUrl:
+          input.sidecarUrl !== undefined
+            ? input.sidecarUrl.trim() || undefined
+            : sameEndpoint
+              ? existing?.sidecarUrl
+              : undefined,
+        sidecarToken:
+          input.sidecarToken !== undefined
+            ? input.sidecarToken.trim() || undefined
+            : sameEndpoint
+              ? existing?.sidecarToken
+              : undefined,
+        source: input.source,
+        pid: input.pid ?? (sameEndpoint ? existing?.pid : undefined),
+        updatedAt: input.updatedAt ?? new Date().toISOString(),
+      };
+      atomicWriteJson(this.agyLsRuntimePath, next);
+      return next;
+    });
+  }
+
+  public clearAgyLsRuntimeIfOwned(pid: number): void {
+    this.withLock(() => {
+      const current = this.readAgyLsRuntime();
+      if (current && current.pid === pid) {
+        try {
+          fs.unlinkSync(this.agyLsRuntimePath);
+        } catch {
+          // Ignore missing file.
+        }
+      }
+    });
+  }
+
+  public syncAgyLsRuntimeFromEnv(
+    env: NodeJS.ProcessEnv = process.env,
+    opts: {
+      source?: AgyLsRuntimeInfo["source"];
+      workspacePaths?: string[];
+      cwd?: string;
+      pid?: number;
+      sidecarUrl?: string;
+      sidecarToken?: string;
+      throttleMs?: number;
+    } = {},
+  ): AgyLsRuntimeInfo | null {
+    const lsAddress = env.ANTIGRAVITY_LS_ADDRESS?.trim();
+    const csrfToken = env.ANTIGRAVITY_CSRF_TOKEN?.trim();
+    if (!lsAddress || !csrfToken) return null;
+
+    const agentapiExe = env.ANTIGRAVITY_AGENTAPI_EXE?.trim() || undefined;
+    const appDataDir = env.ANTIGRAVITY_APP_DATA_DIR?.trim() || undefined;
+    const projectId = env.ANTIGRAVITY_PROJECT_ID?.trim() || undefined;
+
+    const workspaceProjectIds: Record<string, string> = {};
+    if (projectId) {
+      const rawPaths = [
+        ...(Array.isArray(opts.workspacePaths) ? opts.workspacePaths : []),
+        ...(opts.cwd ? [opts.cwd] : []),
+      ];
+      for (const p of rawPaths) {
+        const norm = normalizeWorkspaceKey(p);
+        if (norm) workspaceProjectIds[norm] = projectId;
+      }
+    }
+
+    const existing = this.readAgyLsRuntime();
+    const throttleMs = opts.throttleMs ?? 60_000;
+    if (existing) {
+      const sameCore =
+        existing.lsAddress === lsAddress &&
+        existing.csrfToken === csrfToken &&
+        (!agentapiExe || existing.agentapiExe === agentapiExe) &&
+        (!appDataDir || existing.appDataDir === appDataDir) &&
+        (!projectId || existing.defaultProjectId === projectId) &&
+        (opts.sidecarUrl === undefined || existing.sidecarUrl === opts.sidecarUrl) &&
+        (opts.sidecarToken === undefined || existing.sidecarToken === opts.sidecarToken);
+      const hasNewWorkspace = Object.entries(workspaceProjectIds).some(
+        ([k, v]) => existing.workspaceProjectIds?.[k] !== v,
+      );
+      const updatedMs = Date.parse(existing.updatedAt);
+      if (
+        sameCore &&
+        !hasNewWorkspace &&
+        Number.isFinite(updatedMs) &&
+        Date.now() - updatedMs < throttleMs
+      ) {
+        return existing;
+      }
+    }
+
+    return this.writeAgyLsRuntime({
+      lsAddress,
+      csrfToken,
+      agentapiExe,
+      appDataDir,
+      defaultProjectId: projectId,
+      workspaceProjectIds: Object.keys(workspaceProjectIds).length > 0 ? workspaceProjectIds : undefined,
+      sidecarUrl: opts.sidecarUrl,
+      sidecarToken: opts.sidecarToken,
+      source: opts.source ?? "hook",
+      pid: opts.pid,
+    });
+  }
+}
+
+export function normalizeWorkspaceKey(p?: string): string {
+  const trimmed = p?.trim();
+  if (!trimmed) return "";
+  const resolved = path.resolve(trimmed).replaceAll("\\", "/").replace(/\/+$/, "");
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
