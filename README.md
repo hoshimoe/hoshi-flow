@@ -139,6 +139,8 @@ The AGY bridge checks the file metadata of `CODEX_HOME/auth.json` every five sec
 
 To opt in to automatic runtime updates, run `npm run restart:agy -- --auto-update`. The AGY bridge checks the latest stable GitHub release at startup and every six hours. It verifies the GitHub SHA-256 digest before replacing existing local AGY, Codex and Claude bundles. AGY reloads the bridge, other processes use the new files on next start. Remove `~/.hoshi-flow/auto-update.enabled` to disable updates.
 
+The updater respects `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` for GitHub traffic only.
+
 ---
 
 ## What Works Out of the Box

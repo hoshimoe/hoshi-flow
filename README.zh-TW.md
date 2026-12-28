@@ -139,6 +139,8 @@ AGY 橋接服務閒置時每 5 秒檢查一次 `CODEX_HOME/auth.json` 的檔案�
 
 執行 `npm run restart:agy -- --auto-update` 可啟用自動更新。AGY 橋接服務啟動後及每 6 小時會查詢 GitHub 最新穩定版，核對 GitHub 提供的 SHA-256 後更新本機既有的 AGY、Codex 和 Claude 執行檔。AGY 會重載橋接服務，其他程序下次啟動時生效。移除 `~/.hoshi-flow/auto-update.enabled` 即可停用。
 
+更新器只對 GitHub 下載套用 `HTTP_PROXY`、`HTTPS_PROXY` 和 `NO_PROXY`。
+
 ---
 
 ## 開箱即用的核心能力

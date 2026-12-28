@@ -1,3 +1,4 @@
+import { EnvHttpProxyAgent } from "undici";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -125,16 +126,30 @@ export async function updateInstalled(
   }
 }
 
+// Scope proxy handling to release traffic, including redirects to GitHub's
+// asset host. Local MCP and other application requests retain their dispatcher.
+export async function checkForUpdates(home: string, shared: string, ready: () => boolean) {
+  if (!ready()) return null;
+  const dispatcher = new EnvHttpProxyAgent();
+  const request: typeof fetch = (url, init) => {
+    const options = { ...init, dispatcher };
+    return fetch(url, options);
+  };
+  try {
+    return await updateInstalled(home, request, shared, ready);
+  } finally {
+    await dispatcher.destroy();
+  }
+}
+
 export function startUpdateChecks(shared: string, isIdleOwner: () => boolean): () => void {
   const home = os.homedir();
   const optIn = path.join(shared, "auto-update.enabled");
   let stopped = false;
   const ready = () => !stopped && fs.existsSync(optIn) && isIdleOwner();
-  const check = async () => {
-    if (ready()) await updateInstalled(home, fetch, shared, ready);
-  };
-  const tick = () => void check().catch((err) => {
-    console.error("[hoshi-flow] update deferred:", err instanceof Error ? err.message : "unknown error");
+  const tick = () => void checkForUpdates(home, shared, ready).catch(() => {
+    // Proxy URLs may contain credentials. Keep network errors out of MCP logs.
+    console.error("[hoshi-flow] runtime update deferred until next check");
   });
   const startup = setTimeout(tick, 30_000);
   const interval = setInterval(tick, 6 * 60 * 60 * 1000);

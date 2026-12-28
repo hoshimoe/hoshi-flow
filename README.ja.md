@@ -139,6 +139,8 @@ AGY ブリッジは待機中に 5 秒ごと、またタスクの送信前に `CO
 
 `npm run restart:agy -- --auto-update` で自動更新を有効にできます。AGY ブリッジは起動後と 6 時間ごとに GitHub の最新安定版を確認し、GitHub の SHA-256 と照合したうえで既存の AGY、Codex、Claude のランタイムを更新します。AGY はブリッジを再読み込みし、他のプロセスでは次回起動時に反映されます。`~/.hoshi-flow/auto-update.enabled` を削除すると無効になります。
 
+更新時の GitHub 通信にのみ `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` を適用します。
+
 ---
 
 ## そのまま使える主な機能

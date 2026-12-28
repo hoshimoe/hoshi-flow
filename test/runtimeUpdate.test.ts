@@ -5,7 +5,7 @@ import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { version } from "../package.json";
-import { newer, updateInstalled } from "../src/server/runtimeUpdate.js";
+import { checkForUpdates, newer, updateInstalled } from "../src/server/runtimeUpdate.js";
 
 let home: string;
 let root: string;
@@ -45,6 +45,24 @@ function release(badDigest = false) {
     tag_name: "v" + target, assets: [{ name, browser_download_url: url, digest, size: data.length }],
   })).mockResolvedValueOnce(new Response(data));
 }
+
+it("uses a private proxy dispatcher only for update requests", async () => {
+  const original = globalThis.fetch;
+  const mock = release();
+  vi.stubGlobal("fetch", mock);
+  try {
+    expect(await checkForUpdates(home, path.join(home, ".hoshi-flow"), () => false)).toBeNull();
+    expect(mock).not.toHaveBeenCalled();
+    expect(await checkForUpdates(home, path.join(home, ".hoshi-flow"), () => true)).toBe(target);
+    const opts = mock.mock.calls.map(([, options]) => options as RequestInit & { dispatcher?: unknown });
+    expect(opts).toHaveLength(2);
+    expect(opts[0].dispatcher).toBeDefined();
+    expect(opts[1].dispatcher).toBe(opts[0].dispatcher);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  expect(globalThis.fetch).toBe(original);
+});
 
 it("only accepts strictly newer stable versions", () => {
   expect(newer("1.10.0", "1.9.10")).toBe(true);
