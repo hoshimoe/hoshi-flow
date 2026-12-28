@@ -133,6 +133,7 @@ export interface BridgeSessionMeta {
   source: string;
   archived: boolean;
   loaded: boolean;
+  externalWriter?: boolean;
   pendingRequestCount: number;
   unreadInboxCount: number;
 }
@@ -145,6 +146,18 @@ export interface AgyConversationMeta {
   updatedAt: number;
   runState?: string;
   messageCount: number;
+}
+
+export interface ClaudeSessionMeta {
+  sessionId: string;
+  shortId: string;
+  title: string;
+  preview: string;
+  cwd?: string;
+  model?: string;
+  updatedAt: number;
+  messageCount: number;
+  source: "claude_code_jsonl" | "peer_registry";
 }
 
 export interface SessionContextTurn {
@@ -207,6 +220,7 @@ export interface SessionReplyResult {
   pendingRequests: PendingRequest[];
   inboxMessages: BridgeMessage[];
   lastSeq: number;
+  externalWriter?: boolean;
   timedOutWait?: boolean;
   events?: Array<{ seq: number; timestamp: string; type: string; summary: string }>;
 }
@@ -225,6 +239,8 @@ export interface SessionTranscriptTurn {
 }
 
 export interface RuntimeEndpointInfo {
+  pluginVersion?: string;
+  restartId?: string;
   url: string;
   port: number;
   token: string;
@@ -255,6 +271,38 @@ export interface AgyWakeResult {
   method?: "sidecar" | "agentapi";
   reason?: "missing_ls_runtime" | "stale_ls_runtime" | "agentapi_missing" | "rpc_error";
   error?: string;
+}
+
+export interface ClaudeWakeResult {
+  woken: boolean;
+  peerId: string;
+  sessionId?: string;
+  method?: "live_waiter" | "claude_cli" | "claude_channel";
+  resumed?: boolean;
+  queuedBehindActiveTurn?: boolean;
+  pid?: number;
+  cwd?: string;
+  model?: string;
+  effort?: ReasoningEffort;
+  status?: "inProgress" | "completed" | "failed" | "queued";
+  replyText?: string;
+  reason?: "claude_binary_missing" | "spawn_error" | "cli_error";
+  error?: string;
+}
+
+export interface CodexWakeResult {
+  woken: boolean;
+  sessionId?: string;
+  method?: "app_server" | "offline_app_server" | "live_waiter";
+  action?: "started" | "resumed" | "steered" | "review_started";
+  reason?: "codex_binary_missing" | "active_writer_locked" | "rpc_error";
+  error?: string;
+}
+
+export interface ClaudeAliasBinding {
+  sessionId: string;
+  cwd?: string;
+  updatedAt: string;
 }
 
 export type PeerMessageKind =
@@ -376,6 +424,7 @@ export interface BridgeStateFile {
   peers: Record<string, RegisteredPeer>;
   peerMessages: PeerMessage[];
   workflows: Record<string, WorkflowRun>;
+  claudeAliasBindings?: Record<string, ClaudeAliasBinding>;
   uiLocale?: UiLocale;
 }
 
@@ -400,11 +449,16 @@ export interface DashboardSnapshot {
     agyLsConnected?: boolean;
     agyLsSource?: AgyLsRuntimeInfo["source"] | null;
     agyLsAddress?: string | null;
+    claudeWakeAvailable?: boolean;
+    claudeBinary?: string | null;
+    claudeVersion?: string | null;
+    claudeBinarySource?: "env" | "path" | "claude_desktop_bundled" | "local_fallback" | null;
     lastError?: string | null;
   };
   roleBindings: Partial<Record<SessionRole, string>>;
   sessions: BridgeSessionMeta[];
   agyConversations: AgyConversationMeta[];
+  claudeSessions?: ClaudeSessionMeta[];
   pendingRequests: PendingRequest[];
   inbox: BridgeMessage[];
   peers: RegisteredPeer[];

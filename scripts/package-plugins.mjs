@@ -124,6 +124,8 @@ function ensureBuilt() {
     path.join(distDir, "hoshi-flow-claude-mcp.mjs"),
     path.join(distDir, "hoshi-flow-hook.mjs"),
     path.join(distDir, "hoshi-flow-sidecar.mjs"),
+    path.join(distDir, "hoshi-flow-claude-hook.mjs"),
+    path.join(distDir, "hoshi-flow-codex-hook.mjs"),
     path.join(distDir, "ui", "app.html"),
   ];
   for (const file of required) {
@@ -158,6 +160,7 @@ function buildAntigravityZip() {
         env: {
           HOSHI_FLOW_APP_HTML: "${PLUGIN_ROOT}/dist/ui/app.html",
           HOSHI_FLOW_HTTP_PORT: "47835",
+          HOSHI_FLOW_BUNDLE_VERSION: VERSION,
         },
         timeoutSeconds: 600,
         tools: {
@@ -203,7 +206,7 @@ description: Orchestrate cross-agent (Antigravity / Codex / Claude Desktop) and 
 # Hoshi Flow — Cross-Agent & AGY Cross-Conversation Workflow Guide
 
 - **Same-Origin AGY <-> AGY & Cross-Agent Wake**: Use \`send_peer_message(from_session="agy:<self>", to="agy:<target>", ...)\` and \`get_peer_messages\`. Enable the bundled \`hoshi-flow/peer-bus\` sidecar (or run \`node ~/.gemini/config/plugins/hoshi-flow/dist/hoshi-flow-hook.mjs --sync-ls-env\` once from an Antigravity shell) so deliveries to existing \`agy:<id>\` automatically wake idle conversations via \`agentapi send-message\` and \`new:agy\` spawns new conversations automatically. Lifecycle hooks (\`SessionStart\` / \`PreInvocation\` / \`Stop\`) act as an automatic fallback.
-- **Cross-Agent Coordination**: Address Codex (\`dev\` / \`review\` / \`test\` / \`codex:<id>\`), Claude Desktop (\`claude:desktop\` / \`claude:<id>\`), workflow channels (\`workflow:<wfId>\`), or \`broadcast\`.
+- **Cross-Agent Coordination & Auto-Wake**: Address Codex (\`dev\` / \`review\` / \`test\` / \`codex:<id>\` / \`new:codex\`), Claude (\`claude:desktop\` / \`claude:<id>\` / \`new:claude\`), workflow channels (\`workflow:<wfId>\`), or \`broadcast\`. All three platforms support automatic live wake and replies.
 - **Stateful DAG Workflows**: Use \`create_workflow\`, \`dispatch_workflow_task\`, \`update_workflow_task\`, and \`get_workflow\` to coordinate multi-stage tasks with automatic upstream context bundling and unblock alerts.
 `;
 
@@ -311,7 +314,8 @@ description: Communicate from Codex sessions with Antigravity (AGY), Claude Desk
 
 # Hoshi Flow Codex Plugin
 
-- \`send_peer_message\` / \`get_peer_messages\`: Message any \`agy:<id>\`, \`codex:<id>\`, \`claude:desktop\`, \`workflow:<wfId>\`, or \`broadcast\`.
+- \`send_peer_message\` / \`get_peer_messages\`: Message and auto-wake any \`agy:<id>\`, \`new:agy\`, \`codex:<id>\`, \`new:codex\`, \`claude:desktop\`, \`claude:<id>\`, \`new:claude\`, \`workflow:<wfId>\`, or \`broadcast\`.
+- \`list_agy_conversations\` / \`list_claude_sessions\` / \`list_bridge_sessions\`: Discover sessions across all platforms.
 - \`create_workflow\` / \`get_workflow\` / \`dispatch_workflow_task\` / \`update_workflow_task\`: Coordinate stateful multi-agent workflows.
 - \`notify_orchestrator\` / \`ask_orchestrator\` / \`pull_orchestrator_reply\` / \`get_session_context\` / \`handoff_session\`.
 `;
@@ -375,6 +379,10 @@ try {
     {
       name: "plugins/hoshi-flow/dist/hoshi-flow-codex-mcp.mjs",
       data: fs.readFileSync(path.join(distDir, "hoshi-flow-codex-mcp.mjs")),
+    },
+    {
+      name: "plugins/hoshi-flow/dist/hoshi-flow-codex-hook.mjs",
+      data: fs.readFileSync(path.join(distDir, "hoshi-flow-codex-hook.mjs")),
     },
     { name: "install-codex-plugin.mjs", data: installHelper },
     { name: "LICENSE", data: LICENSE_TEXT },
@@ -451,6 +459,7 @@ function buildClaudeDesktopMcpb() {
       { name: "send_message", description: "Dispatch or steer a task on Codex dev/review/test sessions" },
       { name: "get_reply", description: "Read or wait for Codex session replies and approval requests" },
       { name: "list_agy_conversations", description: "List local Antigravity (AGY) conversations and IDs" },
+      { name: "list_claude_sessions", description: "List local Claude Code / Claude Desktop sessions and IDs" },
       { name: "get_session_context", description: "Read handoff summary from any AGY, Codex, or Claude session" },
       { name: "handoff_session", description: "Hand off, resume, or trigger independent review across agents" },
     ],
@@ -481,6 +490,10 @@ function buildClaudeDesktopMcpb() {
       data: fs.readFileSync(path.join(distDir, "hoshi-flow-claude-mcp.mjs")),
     },
     {
+      name: "server/hoshi-flow-claude-hook.mjs",
+      data: fs.readFileSync(path.join(distDir, "hoshi-flow-claude-hook.mjs")),
+    },
+    {
       name: "server/ui/app.html",
       data: fs.readFileSync(path.join(distDir, "ui", "app.html")),
     },
@@ -494,6 +507,20 @@ function buildClaudeDesktopMcpb() {
   return { fileName, outPath, entries: entries.length };
 }
 
+// Fixed bundle names keep the updater independent of archive extraction
+// and of the installer's host-specific paths and settings.
+function buildRuntimeUpdate() {
+  const files = Object.fromEntries([
+    "hoshi-flow-server.mjs", "hoshi-flow-hook.mjs", "hoshi-flow-sidecar.mjs",
+    "hoshi-flow-codex-mcp.mjs", "hoshi-flow-codex-hook.mjs",
+    "hoshi-flow-claude-mcp.mjs", "hoshi-flow-claude-hook.mjs", "ui/app.html",
+  ].map(name => [name, fs.readFileSync(path.join(distDir, name), "utf8")]));
+  const fileName = `hoshi-flow-v${VERSION}-runtime.json.gz`;
+  const outPath = path.join(releaseDir, fileName);
+  fs.writeFileSync(outPath, zlib.gzipSync(JSON.stringify({ version: VERSION, files })));
+  return { fileName, outPath, entries: Object.keys(files).length };
+}
+
 function main() {
   ensureBuilt();
   fs.rmSync(releaseDir, { recursive: true, force: true });
@@ -503,6 +530,7 @@ function main() {
     buildAntigravityZip(),
     buildCodexZip(),
     buildClaudeDesktopMcpb(),
+    buildRuntimeUpdate(),
   ];
 
   const checksumLines = [];

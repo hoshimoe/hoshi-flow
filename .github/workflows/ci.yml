@@ -61,5 +61,6 @@ jobs:
           path: |
             release/*.zip
             release/*.mcpb
+            release/*-runtime.json.gz
             release/SHA256SUMS.txt
           retention-days: 14

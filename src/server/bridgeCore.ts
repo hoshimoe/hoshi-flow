@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
+import { CodexAuthChangedError } from "../codex/appServerClient.js";
 import { EventEmitter } from "node:events";
+import { ClaudeSessionManager } from "../claude/claudeSessionManager.js";
 import {
   CodexSessionManager,
   type CodexAskInput,
@@ -22,6 +24,12 @@ import {
   wakeAgyConversation,
   type TriggerAgyConversationResult,
 } from "../shared/agyConversations.js";
+import {
+  listClaudeSessions,
+  readClaudeSessionTranscript,
+  resolveClaudeSessionId,
+} from "../shared/claudeSessions.js";
+import { isCodexWriterLockError } from "../shared/codexRollout.js";
 import { getRoleLabel, isSessionRole, normalizeModelAlias, ROLE_PRESETS } from "../shared/roles.js";
 import type {
   AgyConversationMeta,
@@ -29,7 +37,10 @@ import type {
   AgyWakeResult,
   BridgeMessage,
   BridgeSessionMeta,
+  ClaudeSessionMeta,
+  ClaudeWakeResult,
   CodexModelSummary,
+  CodexWakeResult,
   DashboardSnapshot,
   HandoffAction,
   PeerMessage,
@@ -55,6 +66,8 @@ import type {
 export interface BridgeCoreOptions {
   getReverseHttpUrl?: () => string | null;
   env?: NodeJS.ProcessEnv;
+  defaultCwd?: string;
+  claudeManager?: ClaudeSessionManager;
 }
 
 export interface HandoffSessionOptions {
@@ -110,12 +123,15 @@ export interface SendPeerMessageResult {
     | "delivered_live"
     | "queued_for_agy"
     | "queued_for_claude"
+    | "queued_for_codex"
     | "queued"
     | "broadcast_queued";
   targetPeer: string;
   sendResult?: SendMessageResult;
   agyConversation?: TriggerAgyConversationResult;
   agyWake?: AgyWakeResult;
+  claudeWake?: ClaudeWakeResult;
+  codexWake?: CodexWakeResult;
   deliveryHint?: string;
 }
 
@@ -189,6 +205,7 @@ type ResolvedPeerAddress =
   | { kind: "workflow"; canonical: string; workflowId: string; label: string }
   | { kind: "new_agy"; canonical: "new:agy"; platform: "agy"; label: string }
   | { kind: "new_codex"; canonical: "new:codex"; platform: "codex"; label: string }
+  | { kind: "new_claude"; canonical: "new:claude"; platform: "claude"; label: string }
   | { kind: "codex_role"; canonical: string; platform: "codex"; role: SessionRole; label: string }
   | {
       kind: "peer";
@@ -395,19 +412,45 @@ function buildTemplateTasks(template: WorkflowTemplate, owner?: string): Workflo
 
 export class BridgeCore {
   public readonly manager: CodexSessionManager;
+  public readonly claudeManager: ClaudeSessionManager;
   private readonly options: BridgeCoreOptions;
   private readonly peerEvents = new EventEmitter();
+  private readonly activePeerWaiters = new Map<string, number>();
   private cachedModels: CodexModelSummary[] = [];
 
   constructor(manager: CodexSessionManager, options: BridgeCoreOptions = {}) {
     this.manager = manager;
     this.options = options;
     this.peerEvents.setMaxListeners(100);
+    manager.client.on("disconnect", () => { this.cachedModels = []; });
+    this.claudeManager =
+      options.claudeManager ??
+      new ClaudeSessionManager(manager.store, {
+        env: options.env,
+        defaultCwd: options.defaultCwd,
+        onAutoReply: async (payload) => {
+          await this.sendPeerMessage({
+            fromSession: payload.fromSession,
+            fromLabel: payload.fromLabel,
+            to: payload.to,
+            title: payload.title,
+            message: payload.message,
+            kind: payload.kind,
+            priority: payload.priority,
+            workflowId: payload.workflowId,
+            taskId: payload.taskId,
+            replyToId: payload.replyToId,
+            requiresReply: false,
+            deliverLive: true,
+          });
+        },
+      });
 
     // Bind dynamicTools delegate so Codex threads use the exact same cross-session & workflow logic.
     this.manager.setDynamicBridgeDelegate({
       getSessionContext: (sessionRef, turnLimit) => this.getSessionContext(sessionRef, turnLimit),
       listAgyConversations: (opts) => this.listAgyConversations(opts),
+      listClaudeSessions: (opts) => this.listClaudeSessions(opts),
       handoffSession: (opts) => this.handoffSession(opts),
       sendPeerMessage: (opts) =>
         this.sendPeerMessage(opts as unknown as SendPeerMessageOptions),
@@ -422,6 +465,10 @@ export class BridgeCore {
       dispatchWorkflowTask: (opts) =>
         this.dispatchWorkflowTask(opts as unknown as DispatchWorkflowTaskOptions),
     });
+  }
+
+  public close(): void {
+    this.claudeManager.close();
   }
 
   private get env(): NodeJS.ProcessEnv {
@@ -458,6 +505,18 @@ export class BridgeCore {
     });
   }
 
+  public listClaudeSessions(opts: {
+    limit?: number;
+    searchTerm?: string;
+  } = {}): ClaudeSessionMeta[] {
+    return listClaudeSessions({
+      limit: opts.limit ?? 20,
+      searchTerm: opts.searchTerm,
+      env: this.env,
+      store: this.manager.store,
+    });
+  }
+
   public async resolveAnySessionRef(ref: string): Promise<{
     platform: SessionPlatform;
     id: string;
@@ -474,13 +533,29 @@ export class BridgeCore {
       return { platform: "agy", id: agyId };
     }
 
+    if (/^claude:/i.test(raw) || raw.toLowerCase() === "claude") {
+      if (raw.toLowerCase() === "claude") {
+        const bound = this.manager.store.getClaudeAliasBinding("claude:desktop");
+        return { platform: "claude", id: bound?.sessionId ?? "desktop" };
+      }
+      const claudeId = resolveClaudeSessionId(raw, this.env);
+      if (claudeId) return { platform: "claude", id: claudeId };
+      const suffix = raw.slice(7).trim();
+      const bound = this.manager.store.getClaudeAliasBinding(raw);
+      if (bound) return { platform: "claude", id: bound.sessionId };
+      const reg = this.findRegisteredPeerByPrefix(suffix, "claude");
+      if (reg) return { platform: "claude", id: reg.sessionId };
+      throw new Error(`Claude session "${raw}" not found.`);
+    }
+
     if (/^codex:/i.test(raw) || raw === "dev" || raw === "review" || raw === "test") {
       const codex = await this.manager.resolveCodexThreadRef(raw);
       return { platform: "codex", id: codex.threadId, archived: codex.archived };
     }
 
-    // Bare UUID or prefix: check both platforms and disambiguate cleanly.
+    // Bare UUID or prefix: check AGY, Codex, and Claude and disambiguate cleanly.
     const agyId = resolveAgyConversationId(raw, this.env);
+    const claudeId = resolveClaudeSessionId(raw, this.env);
     let codexMatch: { threadId: string; archived: boolean } | null = null;
     try {
       codexMatch = await this.manager.resolveCodexThreadRef(raw);
@@ -490,19 +565,22 @@ export class BridgeCore {
       }
     }
 
-    if (agyId && codexMatch) {
+    const hits: Array<{ platform: SessionPlatform; id: string; archived?: boolean }> = [];
+    if (codexMatch) hits.push({ platform: "codex", id: codexMatch.threadId, archived: codexMatch.archived });
+    if (agyId) hits.push({ platform: "agy", id: agyId });
+    if (claudeId) hits.push({ platform: "claude", id: claudeId });
+
+    if (hits.length > 1) {
+      const desc = hits.map((h) => `${h.platform}:${h.id}`).join(" and ");
       throw new Error(
-        `Session reference "${raw}" matches both AGY (${agyId}) and Codex (${codexMatch.threadId}). Prefix with "agy:" or "codex:".`,
+        `Session reference "${raw}" matches both ${desc}. Prefix with "agy:", "codex:", or "claude:".`,
       );
     }
-    if (codexMatch) {
-      return { platform: "codex", id: codexMatch.threadId, archived: codexMatch.archived };
-    }
-    if (agyId) {
-      return { platform: "agy", id: agyId };
+    if (hits.length === 1) {
+      return hits[0];
     }
 
-    throw new Error(`Session "${raw}" was not found in Codex threads or AGY conversations.`);
+    throw new Error(`Session "${raw}" was not found in Codex threads, AGY conversations, or Claude sessions.`);
   }
 
   private findRegisteredPeerByPrefix(
@@ -553,6 +631,9 @@ export class BridgeCore {
     }
     if (lower === "new:codex") {
       return { kind: "new_codex", canonical: "new:codex", platform: "codex", label: "New Codex" };
+    }
+    if (lower === "new:claude") {
+      return { kind: "new_claude", canonical: "new:claude", platform: "claude", label: "New Claude" };
     }
     if (/^workflow:/i.test(raw)) {
       const wfId = raw.slice("workflow:".length).trim();
@@ -627,6 +708,17 @@ export class BridgeCore {
     if (/^claude:/i.test(raw)) {
       const suffix = raw.slice(7).trim();
       if (!suffix) throw new Error("Claude peer address must include an ID (e.g. claude:desktop).");
+      const diskId = resolveClaudeSessionId(raw, this.env);
+      if (diskId) {
+        const peer = this.manager.store.readState().peers[`claude:${diskId}`];
+        return {
+          kind: "peer",
+          canonical: `claude:${diskId}`,
+          platform: "claude",
+          sessionId: diskId,
+          label: peer?.title ? `Claude: ${peer.title}` : `claude:${diskId.slice(0, 8)}`,
+        };
+      }
       const reg = this.findRegisteredPeerByPrefix(suffix, "claude");
       if (reg) {
         return {
@@ -761,7 +853,7 @@ export class BridgeCore {
     }
 
     throw new Error(
-      `Peer target "${raw}" not found. Use agy:<id>, codex:<id>, claude:<id>, claude:desktop, dev/review/test, workflow:<id>, broadcast, new:agy, or new:codex.`,
+      `Peer target "${raw}" not found. Use agy:<id>, codex:<id>, claude:<id>, claude:desktop, dev/review/test, workflow:<id>, broadcast, new:agy, new:codex, or new:claude.`,
     );
   }
 
@@ -974,6 +1066,479 @@ export class BridgeCore {
     };
   }
 
+  private hasActiveWaiter(targets: string[]): boolean {
+    for (const t of targets) {
+      if ((this.activePeerWaiters.get(t) ?? 0) > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async deliverDirectClaudePeerMessage(input: {
+    fromCanonical: string;
+    fromLabel?: string;
+    targetCanonical: string;
+    targetSessionId?: string;
+    targetLabel?: string;
+    forceNewSession?: boolean;
+    kind: PeerMessageKind;
+    priority: "normal" | "high";
+    title: string;
+    message: string;
+    workflowId?: string;
+    taskId?: string;
+    files?: string[];
+    artifacts?: string[];
+    replyToId?: string;
+    requiresReply?: boolean;
+    deliverLive?: boolean;
+    cwd?: string;
+    model?: string;
+    effort?: ReasoningEffort;
+    sandbox?: SandboxMode;
+    waitSeconds?: number;
+  }): Promise<{
+    message: PeerMessage;
+    delivery: "delivered_live" | "queued_for_claude";
+    targetPeer: string;
+    claudeWake?: ClaudeWakeResult;
+    deliveryHint: string;
+  }> {
+    const isSelf = !input.forceNewSession && input.fromCanonical === input.targetCanonical;
+    const shouldTryLiveWake = input.deliverLive !== false && (!isSelf || input.deliverLive === true);
+
+    if (!shouldTryLiveWake) {
+      const peerMsg = this.manager.store.appendPeerMessage({
+        from: input.fromCanonical,
+        fromLabel: input.fromLabel,
+        to: input.targetCanonical,
+        toLabel: input.targetLabel,
+        kind: input.kind,
+        priority: input.priority,
+        title: input.title,
+        message: input.message,
+        workflowId: input.workflowId,
+        taskId: input.taskId,
+        files: input.files,
+        artifacts: input.artifacts,
+        replyToId: input.replyToId,
+        requiresReply: input.requiresReply,
+        noAutoWake: input.deliverLive === false,
+        deliveryStatus: "queued",
+      });
+      this.peerEvents.emit("message", peerMsg);
+      return {
+        message: peerMsg,
+        delivery: "queued_for_claude",
+        targetPeer: input.targetCanonical,
+        deliveryHint:
+          input.deliverLive === false
+            ? "Queued for target Claude peer (deliver_live=false)."
+            : "Queued for target Claude peer (self-addressed; skipped live wake).",
+      };
+    }
+
+    // 1. Live active waiter short-circuit: if Claude Desktop is actively long-polling get_peer_messages, deliver directly!
+    if (!input.forceNewSession) {
+      const boundSession = this.manager.store.getClaudeAliasBinding(input.targetCanonical);
+      const waiterCandidates = [
+        input.targetCanonical,
+        ...(boundSession ? [`claude:${boundSession.sessionId}`] : []),
+      ];
+      if (this.hasActiveWaiter(waiterCandidates)) {
+        const peerMsg = this.manager.store.appendPeerMessage({
+          from: input.fromCanonical,
+          fromLabel: input.fromLabel,
+          to: input.targetCanonical,
+          toLabel: input.targetLabel,
+          kind: input.kind,
+          priority: input.priority,
+          title: input.title,
+          message: input.message,
+          workflowId: input.workflowId,
+          taskId: input.taskId,
+          files: input.files,
+          artifacts: input.artifacts,
+          replyToId: input.replyToId,
+          requiresReply: input.requiresReply,
+          deliveryStatus: "delivered_live",
+          deliveredTo: [input.targetCanonical],
+        });
+        this.peerEvents.emit("message", peerMsg);
+        const claudeWake: ClaudeWakeResult = {
+          woken: true,
+          peerId: input.targetCanonical,
+          sessionId: boundSession?.sessionId ?? input.targetSessionId,
+          method: "live_waiter",
+          status: "completed",
+        };
+        return {
+          message: peerMsg,
+          delivery: "delivered_live",
+          targetPeer: input.targetCanonical,
+          claudeWake,
+          deliveryHint: `Delivered immediately to active Claude long-poll waiter on ${input.targetCanonical}.`,
+        };
+      }
+    }
+
+    // 2. Check Claude Code CLI availability before optimistic marking.
+    const claudeStatus = this.claudeManager.getStatus();
+    if (!claudeStatus.available) {
+      const peerMsg = this.manager.store.appendPeerMessage({
+        from: input.fromCanonical,
+        fromLabel: input.fromLabel,
+        to: input.targetCanonical,
+        toLabel: input.targetLabel,
+        kind: input.kind,
+        priority: input.priority,
+        title: input.title,
+        message: input.message,
+        workflowId: input.workflowId,
+        taskId: input.taskId,
+        files: input.files,
+        artifacts: input.artifacts,
+        replyToId: input.replyToId,
+        requiresReply: input.requiresReply,
+        deliveryStatus: "queued",
+      });
+      this.peerEvents.emit("message", peerMsg);
+      const claudeWake: ClaudeWakeResult = {
+        woken: false,
+        peerId: input.targetCanonical,
+        reason: "claude_binary_missing",
+        error:
+          "Claude CLI executable not found (checked HOSHI_FLOW_CLAUDE_BIN, PATH, Claude Desktop bundled claude-code, and ~/.local/bin).",
+      };
+      return {
+        message: peerMsg,
+        delivery: "queued_for_claude",
+        targetPeer: input.targetCanonical,
+        claudeWake,
+        deliveryHint: `Queued for target Claude peer (auto-wake unavailable: ${claudeWake.error}). Claude can still read via get_peer_messages or Claude Code hooks.`,
+      };
+    }
+
+    // 3. Optimistically mark delivered_live before spawning Claude CLI so Claude Code hooks never double-inject.
+    const preGeneratedSessionId = input.forceNewSession ? crypto.randomUUID() : undefined;
+    const optimisticTarget = preGeneratedSessionId
+      ? `claude:${preGeneratedSessionId}`
+      : input.targetCanonical;
+
+    const optimisticMsg = this.manager.store.appendPeerMessage({
+      from: input.fromCanonical,
+      fromLabel: input.fromLabel,
+      to: optimisticTarget,
+      toLabel: input.targetLabel,
+      kind: input.kind,
+      priority: input.priority,
+      title: input.title,
+      message: input.message,
+      workflowId: input.workflowId,
+      taskId: input.taskId,
+      files: input.files,
+      artifacts: input.artifacts,
+      replyToId: input.replyToId,
+      requiresReply: input.requiresReply,
+      deliveryStatus: "delivered_live",
+      deliveredTo: [optimisticTarget],
+    });
+
+    const claudeWake = await this.claudeManager.wakeOrDispatch({
+      targetPeer: preGeneratedSessionId ? optimisticTarget : input.targetCanonical,
+      sessionIdOverride: preGeneratedSessionId ?? input.targetSessionId,
+      forceNewSession: false,
+      message: optimisticMsg,
+      cwd: input.cwd,
+      model: input.model,
+      effort: input.effort,
+      sandbox: input.sandbox,
+      waitSeconds: input.waitSeconds,
+    });
+
+    if (claudeWake.woken) {
+      const resolvedPeer = claudeWake.peerId || optimisticTarget;
+      if (resolvedPeer !== optimisticTarget) {
+        this.manager.store.updatePeerMessageDelivery(optimisticMsg.id, {
+          deliveryStatus: "delivered_live",
+          deliveredTo: Array.from(new Set([optimisticTarget, resolvedPeer])),
+        });
+      }
+      if (input.workflowId && resolvedPeer.startsWith("claude:")) {
+        const existingWf = this.manager.store.getWorkflow(input.workflowId);
+        if (existingWf && !existingWf.participants.includes(resolvedPeer)) {
+          this.manager.store.mutateWorkflow(input.workflowId, (wf) => {
+            if (!wf.participants.includes(resolvedPeer)) {
+              wf.participants.push(resolvedPeer);
+            }
+          });
+        }
+      }
+      this.peerEvents.emit("message", optimisticMsg);
+      return {
+        message: optimisticMsg,
+        delivery: "delivered_live",
+        targetPeer: resolvedPeer,
+        claudeWake,
+        deliveryHint: claudeWake.replyText
+          ? `Delivered live and woke Claude session ${resolvedPeer} via ${claudeWake.method ?? "claude_cli"} (completed).`
+          : `Delivered live and woke Claude session ${resolvedPeer} via ${claudeWake.method ?? "claude_cli"} (${claudeWake.resumed ? "resumed" : "started"}${claudeWake.queuedBehindActiveTurn ? ", queued behind active turn" : ""}).${
+              (claudeWake.method ?? "claude_cli") === "claude_cli" && claudeWake.resumed
+                ? " Note: Headless Claude CLI is running on the shared transcript in the background (Claude Desktop UI does not stream background CLI writes live); the final reply will auto-callback on completion."
+                : ""
+            }`,
+      };
+    }
+
+    // Roll back to queued so Claude Code hooks or manual get_peer_messages can still deliver.
+    const reverted =
+      this.manager.store.updatePeerMessageDelivery(optimisticMsg.id, {
+        deliveryStatus: "queued",
+        deliveredTo: null,
+        deliveredAt: null,
+      }) ?? {
+        ...optimisticMsg,
+        deliveryStatus: "queued" as const,
+        deliveredTo: undefined,
+        deliveredAt: undefined,
+      };
+    this.peerEvents.emit("message", reverted);
+    return {
+      message: reverted,
+      delivery: "queued_for_claude",
+      targetPeer: input.targetCanonical,
+      claudeWake,
+      deliveryHint: `Queued for target Claude peer (live wake failed: ${claudeWake.error ?? claudeWake.reason ?? "unknown"}). Auto-delivered via Claude Code hooks or readable via get_peer_messages.`,
+    };
+  }
+
+  private async deliverDirectCodexPeerMessage(input: {
+    fromCanonical: string;
+    fromLabel?: string;
+    targetKind: "new_codex" | "codex_role" | "peer";
+    targetCanonical: string;
+    targetSessionId?: string;
+    targetRole?: SessionRole;
+    targetLabel?: string;
+    kind: PeerMessageKind;
+    priority: "normal" | "high";
+    title: string;
+    body: string;
+    envelopeText: string;
+    workflowId?: string;
+    taskId?: string;
+    files?: string[];
+    artifacts?: string[];
+    replyToId?: string;
+    requiresReply?: boolean;
+    deliverLive?: boolean;
+    cwd?: string;
+    model?: string;
+    effort?: ReasoningEffort;
+    sandbox?: SandboxMode;
+    waitSeconds?: number;
+    addWorkflowParticipant: (peerId?: string) => void;
+  }): Promise<SendPeerMessageResult> {
+    const isSelf = input.targetKind === "peer" && input.fromCanonical === input.targetCanonical;
+    const shouldDeliverLive =
+      input.deliverLive !== false && (!isSelf || input.deliverLive === true);
+
+    if (shouldDeliverLive) {
+      // 1. Live active waiter short-circuit: if Codex (e.g. Codex Desktop) is actively long-polling
+      // get_peer_messages on this session/role, deliver directly without contending for the thread writer lock.
+      if (input.targetKind !== "new_codex") {
+        const waiterCandidates = [
+          input.targetCanonical,
+          ...(input.targetRole ? [`role:${input.targetRole}`] : []),
+        ];
+        if (this.hasActiveWaiter(waiterCandidates)) {
+          const peerMsg = this.manager.store.appendPeerMessage({
+            from: input.fromCanonical,
+            fromLabel: input.fromLabel,
+            to: input.targetCanonical,
+            toLabel: input.targetLabel,
+            kind: input.kind,
+            priority: input.priority,
+            title: input.title,
+            message: input.body,
+            workflowId: input.workflowId,
+            taskId: input.taskId,
+            files: input.files,
+            artifacts: input.artifacts,
+            replyToId: input.replyToId,
+            requiresReply: input.requiresReply,
+            deliveryStatus: "delivered_live",
+            deliveredTo: [input.targetCanonical],
+          });
+          this.peerEvents.emit("message", peerMsg);
+          const codexWake: CodexWakeResult = {
+            woken: true,
+            sessionId: input.targetSessionId,
+            method: "live_waiter",
+          };
+          return {
+            ok: true,
+            message: peerMsg,
+            delivery: "delivered_live",
+            targetPeer: input.targetCanonical,
+            codexWake,
+            deliveryHint: `Delivered immediately to active Codex long-poll waiter on ${input.targetCanonical}.`,
+          };
+        }
+      }
+
+      try {
+        const sendResult = await this.manager.sendMessage({
+          sessionId: input.targetKind === "peer" ? input.targetSessionId : undefined,
+          role: input.targetRole,
+          mode: input.targetKind === "new_codex" ? "start" : "auto",
+          message: input.envelopeText,
+          cwd: input.cwd,
+          model: input.model,
+          effort: input.effort,
+          sandbox: input.sandbox,
+          name: input.targetKind === "new_codex" ? truncateText(input.title, 60) : undefined,
+          handoffFrom: input.fromCanonical,
+          waitSeconds: input.waitSeconds ?? 0,
+        });
+
+        const canonicalTo = `codex:${sendResult.sessionId}`;
+        this.manager.store.upsertPeer({
+          peerId: canonicalTo,
+          platform: "codex",
+          sessionId: sendResult.sessionId,
+          shortId: sendResult.sessionId.slice(0, 8),
+          role: sendResult.role,
+          cwd: input.cwd,
+          workflowIds: input.workflowId ? [input.workflowId] : undefined,
+        });
+        input.addWorkflowParticipant(canonicalTo);
+
+        const peerMsg = this.manager.store.appendPeerMessage({
+          from: input.fromCanonical,
+          fromLabel: input.fromLabel,
+          to: canonicalTo,
+          toLabel: input.targetLabel,
+          kind: input.kind,
+          priority: input.priority,
+          title: input.title,
+          message: input.body,
+          workflowId: input.workflowId,
+          taskId: input.taskId,
+          files: input.files,
+          artifacts: input.artifacts,
+          replyToId: input.replyToId,
+          requiresReply: input.requiresReply,
+          deliveryStatus: "delivered_live",
+          deliveredTo: [canonicalTo],
+        });
+        this.peerEvents.emit("message", peerMsg);
+        const codexWake: CodexWakeResult = {
+          woken: true,
+          sessionId: sendResult.sessionId,
+          method: "app_server",
+          action: sendResult.action,
+        };
+        return {
+          ok: true,
+          message: peerMsg,
+          delivery: "delivered_live",
+          targetPeer: canonicalTo,
+          sendResult,
+          codexWake,
+          deliveryHint: `Delivered live and woke Codex session ${canonicalTo} (${sendResult.action}).`,
+        };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (err instanceof CodexAuthChangedError) throw err;
+        const isWriterLock = isCodexWriterLockError(errMsg);
+        const reason: CodexWakeResult["reason"] = /not found|ENOENT|cannot find codex/i.test(errMsg)
+          ? "codex_binary_missing"
+          : isWriterLock
+            ? "active_writer_locked"
+            : "rpc_error";
+        const canonicalTo = input.targetCanonical;
+        const peerMsg = this.manager.store.appendPeerMessage({
+          from: input.fromCanonical,
+          fromLabel: input.fromLabel,
+          to: canonicalTo,
+          toLabel: input.targetLabel,
+          kind: input.kind,
+          priority: input.priority,
+          title: input.title,
+          message: input.body,
+          workflowId: input.workflowId,
+          taskId: input.taskId,
+          files: input.files,
+          artifacts: input.artifacts,
+          replyToId: input.replyToId,
+          requiresReply: input.requiresReply,
+          deliveryStatus: "queued",
+        });
+        this.peerEvents.emit("message", peerMsg);
+        const codexWake: CodexWakeResult = {
+          woken: false,
+          sessionId: input.targetSessionId,
+          method: "app_server",
+          reason,
+          error: errMsg,
+        };
+        return {
+          ok: true,
+          message: peerMsg,
+          delivery: "queued_for_codex",
+          targetPeer: canonicalTo,
+          codexWake,
+          deliveryHint: isWriterLock
+            ? `Queued for ${canonicalTo}: currently locked by an active external writer (e.g. Codex Desktop). The message will be injected via Codex lifecycle hooks on next turn/stop or read via get_peer_messages; to run in parallel without waiting, target "new:codex" or a role slot.`
+            : `Queued for target Codex session (live wake failed: ${errMsg}).`,
+        };
+      }
+    }
+
+    const canonicalTo = input.targetCanonical;
+    if (input.targetKind === "peer" && input.targetSessionId) {
+      this.manager.store.upsertPeer({
+        peerId: canonicalTo,
+        platform: "codex",
+        sessionId: input.targetSessionId,
+        shortId: input.targetSessionId.slice(0, 8),
+        role: input.targetRole,
+        workflowIds: input.workflowId ? [input.workflowId] : undefined,
+      });
+      input.addWorkflowParticipant(canonicalTo);
+    }
+    const peerMsg = this.manager.store.appendPeerMessage({
+      from: input.fromCanonical,
+      fromLabel: input.fromLabel,
+      to: canonicalTo,
+      toLabel: input.targetLabel,
+      kind: input.kind,
+      priority: input.priority,
+      title: input.title,
+      message: input.body,
+      workflowId: input.workflowId,
+      taskId: input.taskId,
+      files: input.files,
+      artifacts: input.artifacts,
+      replyToId: input.replyToId,
+      requiresReply: input.requiresReply,
+      noAutoWake: input.deliverLive === false,
+      deliveryStatus: "queued",
+    });
+    this.peerEvents.emit("message", peerMsg);
+    return {
+      ok: true,
+      message: peerMsg,
+      delivery: "queued",
+      targetPeer: canonicalTo,
+      deliveryHint: isSelf
+        ? "Queued for target Codex session (self-addressed; skipped live wake)."
+        : "Queued for target Codex session (deliver_live=false).",
+    };
+  }
+
   public async sendPeerMessage(opts: SendPeerMessageOptions): Promise<SendPeerMessageResult> {
     const title = opts.title?.trim();
     const body = opts.message?.trim();
@@ -1032,103 +1597,38 @@ export class BridgeCore {
       resolvedTarget.kind === "codex_role" ||
       (resolvedTarget.kind === "peer" && resolvedTarget.platform === "codex")
     ) {
-      const shouldDeliverLive = opts.deliverLive !== false;
-      if (shouldDeliverLive) {
-        const sendResult = await this.manager.sendMessage({
-          sessionId: resolvedTarget.kind === "peer" ? resolvedTarget.sessionId : undefined,
-          role:
-            resolvedTarget.kind === "codex_role"
-              ? resolvedTarget.role
-              : resolvedTarget.kind === "peer"
-                ? resolvedTarget.role
-                : undefined,
-          mode: resolvedTarget.kind === "new_codex" ? "start" : "auto",
-          message: envelopeText,
-          cwd: opts.cwd,
-          model: opts.model,
-          effort: opts.effort,
-          sandbox: opts.sandbox,
-          name: resolvedTarget.kind === "new_codex" ? truncateText(title, 60) : undefined,
-          handoffFrom: fromCanonical,
-          waitSeconds: opts.waitSeconds ?? 0,
-        });
-
-        const canonicalTo = `codex:${sendResult.sessionId}`;
-        this.manager.store.upsertPeer({
-          peerId: canonicalTo,
-          platform: "codex",
-          sessionId: sendResult.sessionId,
-          shortId: sendResult.sessionId.slice(0, 8),
-          role: sendResult.role,
-          cwd: opts.cwd,
-          workflowIds: workflowId ? [workflowId] : undefined,
-        });
-        addWorkflowParticipant(canonicalTo);
-
-        const peerMsg = this.manager.store.appendPeerMessage({
-          from: fromCanonical,
-          fromLabel: opts.fromLabel,
-          to: canonicalTo,
-          toLabel: resolvedTarget.label,
-          kind,
-          priority,
-          title,
-          message: body,
-          workflowId,
-          taskId: opts.taskId,
-          files: opts.files,
-          artifacts: opts.artifacts,
-          replyToId: opts.replyToId,
-          requiresReply: opts.requiresReply,
-          deliveryStatus: "delivered_live",
-          deliveredTo: [canonicalTo],
-        });
-        this.peerEvents.emit("message", peerMsg);
-        return {
-          ok: true,
-          message: peerMsg,
-          delivery: "delivered_live",
-          targetPeer: canonicalTo,
-          sendResult,
-        };
-      }
-
-      const canonicalTo = resolvedTarget.canonical;
-      if (resolvedTarget.kind === "peer") {
-        this.manager.store.upsertPeer({
-          peerId: canonicalTo,
-          platform: "codex",
-          sessionId: resolvedTarget.sessionId,
-          shortId: resolvedTarget.sessionId.slice(0, 8),
-          role: resolvedTarget.role,
-          workflowIds: workflowId ? [workflowId] : undefined,
-        });
-        addWorkflowParticipant(canonicalTo);
-      }
-      const peerMsg = this.manager.store.appendPeerMessage({
-        from: fromCanonical,
+      return this.deliverDirectCodexPeerMessage({
+        fromCanonical,
         fromLabel: opts.fromLabel,
-        to: canonicalTo,
-        toLabel: resolvedTarget.label,
+        targetKind: resolvedTarget.kind,
+        targetCanonical: resolvedTarget.canonical,
+        targetSessionId: resolvedTarget.kind === "peer" ? resolvedTarget.sessionId : undefined,
+        targetRole:
+          resolvedTarget.kind === "codex_role"
+            ? resolvedTarget.role
+            : resolvedTarget.kind === "peer"
+              ? resolvedTarget.role
+              : undefined,
+        targetLabel: resolvedTarget.label,
         kind,
         priority,
         title,
-        message: body,
+        body,
+        envelopeText,
         workflowId,
         taskId: opts.taskId,
         files: opts.files,
         artifacts: opts.artifacts,
         replyToId: opts.replyToId,
         requiresReply: opts.requiresReply,
-        deliveryStatus: "queued",
+        deliverLive: opts.deliverLive,
+        cwd: opts.cwd,
+        model: opts.model,
+        effort: opts.effort,
+        sandbox: opts.sandbox,
+        waitSeconds: opts.waitSeconds,
+        addWorkflowParticipant,
       });
-      this.peerEvents.emit("message", peerMsg);
-      return {
-        ok: true,
-        message: peerMsg,
-        delivery: "queued",
-        targetPeer: canonicalTo,
-      };
     }
 
     // 2. Target is new:agy (spawn a new Antigravity conversation)
@@ -1235,22 +1735,29 @@ export class BridgeCore {
       };
     }
 
-    // 3b. Target is a Claude Desktop / Claude Code peer
-    if (resolvedTarget.kind === "peer" && resolvedTarget.platform === "claude") {
-      this.manager.store.upsertPeer({
-        peerId: resolvedTarget.canonical,
-        platform: "claude",
-        sessionId: resolvedTarget.sessionId,
-        shortId: resolvedTarget.sessionId.slice(0, 8),
-        workflowIds: workflowId ? [workflowId] : undefined,
-      });
-      addWorkflowParticipant(resolvedTarget.canonical);
+    // 3b. Target is a Claude Desktop / Claude Code peer (or new:claude)
+    if (
+      resolvedTarget.kind === "new_claude" ||
+      (resolvedTarget.kind === "peer" && resolvedTarget.platform === "claude")
+    ) {
+      if (resolvedTarget.kind === "peer") {
+        this.manager.store.upsertPeer({
+          peerId: resolvedTarget.canonical,
+          platform: "claude",
+          sessionId: resolvedTarget.sessionId,
+          shortId: resolvedTarget.sessionId.slice(0, 8),
+          workflowIds: workflowId ? [workflowId] : undefined,
+        });
+        addWorkflowParticipant(resolvedTarget.canonical);
+      }
 
-      const peerMsg = this.manager.store.appendPeerMessage({
-        from: fromCanonical,
+      const delivered = await this.deliverDirectClaudePeerMessage({
+        fromCanonical,
         fromLabel: opts.fromLabel,
-        to: resolvedTarget.canonical,
-        toLabel: resolvedTarget.label,
+        targetCanonical: resolvedTarget.canonical,
+        targetSessionId: resolvedTarget.kind === "peer" ? resolvedTarget.sessionId : undefined,
+        targetLabel: resolvedTarget.label,
+        forceNewSession: resolvedTarget.kind === "new_claude",
         kind,
         priority,
         title,
@@ -1261,17 +1768,21 @@ export class BridgeCore {
         artifacts: opts.artifacts,
         replyToId: opts.replyToId,
         requiresReply: opts.requiresReply,
-        deliveryStatus: "queued",
+        deliverLive: opts.deliverLive,
+        cwd: opts.cwd,
+        model: opts.model,
+        effort: opts.effort,
+        sandbox: opts.sandbox,
+        waitSeconds: opts.waitSeconds,
       });
-      this.peerEvents.emit("message", peerMsg);
 
       return {
         ok: true,
-        message: peerMsg,
-        delivery: "queued_for_claude",
-        targetPeer: resolvedTarget.canonical,
-        deliveryHint:
-          "Queued for target Claude Desktop peer. Claude can read or long-poll via get_peer_messages or view it live in the embedded Hoshi Flow MCP App panel.",
+        message: delivered.message,
+        delivery: delivered.delivery,
+        targetPeer: delivered.targetPeer,
+        claudeWake: delivered.claudeWake,
+        deliveryHint: delivered.deliveryHint,
       };
     }
 
@@ -1350,6 +1861,9 @@ export class BridgeCore {
 
     const waitSec = Math.max(0, Math.min(opts.waitSeconds ?? 0, 120));
     if (current.messages.length === 0 && waitSec > 0) {
+      if (targetPeer !== "all") {
+        this.activePeerWaiters.set(targetPeer, (this.activePeerWaiters.get(targetPeer) ?? 0) + 1);
+      }
       await new Promise<void>((resolve) => {
         let settled = false;
         const finish = (timedOut: boolean) => {
@@ -1358,6 +1872,11 @@ export class BridgeCore {
           clearTimeout(timeout);
           clearInterval(poll);
           this.peerEvents.off("message", onMessage);
+          if (targetPeer !== "all") {
+            const remaining = (this.activePeerWaiters.get(targetPeer) ?? 1) - 1;
+            if (remaining <= 0) this.activePeerWaiters.delete(targetPeer);
+            else this.activePeerWaiters.set(targetPeer, remaining);
+          }
           timedOutWait = timedOut;
           resolve();
         };
@@ -1727,43 +2246,128 @@ export class BridgeCore {
       this.peerEvents.emit("message", wfMsg);
       notifications.push(wfMsg);
 
-      // 2. Direct alert to workflow owner when important state changes happen
-      if (isUrgent && workflow.owner && workflow.owner !== updatedBy) {
-        if (workflow.owner.startsWith("agy:")) {
-          const ownerDelivered = await this.deliverDirectAgyPeerMessage({
+      const deliverWorkflowAlert = async (alert: {
+        targetPeer: string;
+        kind: PeerMessageKind;
+        title: string;
+        message: string;
+        taskId: string;
+        files?: string[];
+        artifacts?: string[];
+      }): Promise<PeerMessage> => {
+        if (alert.targetPeer.startsWith("agy:")) {
+          const delivered = await this.deliverDirectAgyPeerMessage({
             fromCanonical: updatedBy,
-            targetCanonical: workflow.owner,
-            targetSessionId: workflow.owner.slice("agy:".length),
-            kind: msgKind,
+            targetCanonical: alert.targetPeer,
+            targetSessionId: alert.targetPeer.slice("agy:".length),
+            kind: alert.kind,
             priority: "high",
-            title: `[Workflow ${workflow.workflowId}] ${updatedTask.taskId} ${updatedTask.status}`,
-            message: detailLines,
+            title: alert.title,
+            message: alert.message,
             workflowId: workflow.workflowId,
-            taskId: updatedTask.taskId,
-            files: updatedTask.files,
-            artifacts: updatedTask.artifacts,
+            taskId: alert.taskId,
+            files: alert.files,
+            artifacts: alert.artifacts,
           });
-          notifications.push(ownerDelivered.message);
-        } else {
-          const ownerMsg = this.manager.store.appendPeerMessage({
-            from: updatedBy,
-            to: workflow.owner,
-            kind: msgKind,
-            priority: "high",
-            title: `[Workflow ${workflow.workflowId}] ${updatedTask.taskId} ${updatedTask.status}`,
-            message: detailLines,
-            workflowId: workflow.workflowId,
-            taskId: updatedTask.taskId,
-            files: updatedTask.files,
-            artifacts: updatedTask.artifacts,
-            deliveryStatus: "queued",
-          });
-          this.peerEvents.emit("message", ownerMsg);
-          notifications.push(ownerMsg);
+          return delivered.message;
         }
+        if (alert.targetPeer.startsWith("claude:")) {
+          const delivered = await this.deliverDirectClaudePeerMessage({
+            fromCanonical: updatedBy,
+            targetCanonical: alert.targetPeer,
+            targetSessionId: alert.targetPeer.slice("claude:".length),
+            kind: alert.kind,
+            priority: "high",
+            title: alert.title,
+            message: alert.message,
+            workflowId: workflow.workflowId,
+            taskId: alert.taskId,
+            files: alert.files,
+            artifacts: alert.artifacts,
+            cwd: workflow.cwd,
+          });
+          return delivered.message;
+        }
+        const strippedRole = alert.targetPeer.startsWith("role:")
+          ? alert.targetPeer.slice("role:".length)
+          : alert.targetPeer;
+        if (alert.targetPeer.startsWith("codex:") || isSessionRole(strippedRole)) {
+          const explicitRole = isSessionRole(strippedRole) ? strippedRole : undefined;
+          const sessionId = explicitRole
+            ? this.manager.store.getRoleBinding(explicitRole)
+            : alert.targetPeer.slice("codex:".length);
+          const role = explicitRole ?? (sessionId ? this.manager.store.getSessionRole(sessionId) : undefined);
+          const envelopeText = this.buildPeerEnvelopePrompt({
+            from: updatedBy,
+            kind: alert.kind,
+            priority: "high",
+            title: alert.title,
+            message: alert.message,
+            workflowId: workflow.workflowId,
+            taskId: alert.taskId,
+            files: alert.files,
+            artifacts: alert.artifacts,
+          });
+          const delivered = await this.deliverDirectCodexPeerMessage({
+            fromCanonical: updatedBy,
+            targetKind: sessionId ? "peer" : "codex_role",
+            targetCanonical: sessionId ? `codex:${sessionId}` : `role:${strippedRole}`,
+            targetSessionId: sessionId,
+            targetRole: role,
+            kind: alert.kind,
+            priority: "high",
+            title: alert.title,
+            body: alert.message,
+            envelopeText,
+            workflowId: workflow.workflowId,
+            taskId: alert.taskId,
+            files: alert.files,
+            artifacts: alert.artifacts,
+            cwd: workflow.cwd,
+            addWorkflowParticipant: (peerId) => {
+              if (!peerId) return;
+              const cur = this.manager.store.getWorkflow(workflow.workflowId);
+              if (cur && !cur.participants.includes(peerId)) {
+                this.manager.store.mutateWorkflow(workflow.workflowId, (w) => {
+                  if (!w.participants.includes(peerId)) w.participants.push(peerId);
+                });
+              }
+            },
+          });
+          return delivered.message;
+        }
+        const fallbackMsg = this.manager.store.appendPeerMessage({
+          from: updatedBy,
+          to: alert.targetPeer,
+          kind: alert.kind,
+          priority: "high",
+          title: alert.title,
+          message: alert.message,
+          workflowId: workflow.workflowId,
+          taskId: alert.taskId,
+          files: alert.files,
+          artifacts: alert.artifacts,
+          deliveryStatus: "queued",
+        });
+        this.peerEvents.emit("message", fallbackMsg);
+        return fallbackMsg;
+      };
+
+      // 2. Direct alert to workflow owner when important state changes happen (live-wakes AGY, Codex, and Claude!)
+      if (isUrgent && workflow.owner && workflow.owner !== updatedBy) {
+        const ownerMsg = await deliverWorkflowAlert({
+          targetPeer: workflow.owner,
+          kind: msgKind,
+          title: `[Workflow ${workflow.workflowId}] ${updatedTask.taskId} ${updatedTask.status}`,
+          message: detailLines,
+          taskId: updatedTask.taskId,
+          files: updatedTask.files,
+          artifacts: updatedTask.artifacts,
+        });
+        notifications.push(ownerMsg);
       }
 
-      // 3. Direct unblock notification to assignees of newly unblocked downstream tasks
+      // 3. Direct unblock notification to assignees of newly unblocked downstream tasks (live-wakes AGY, Codex, and Claude!)
       for (const unblockedId of newlyUnblockedTaskIds) {
         const nextTask = workflow.tasks.find((t) => t.taskId === unblockedId);
         if (!nextTask?.assignee || nextTask.assignee === updatedBy) continue;
@@ -1776,36 +2380,15 @@ export class BridgeCore {
         ]
           .filter(Boolean)
           .join("\n");
-        if (nextTask.assignee.startsWith("agy:")) {
-          const unblockDelivered = await this.deliverDirectAgyPeerMessage({
-            fromCanonical: updatedBy,
-            targetCanonical: nextTask.assignee,
-            targetSessionId: nextTask.assignee.slice("agy:".length),
-            kind: "sync",
-            priority: "high",
-            title: `[Workflow ${workflow.workflowId}] Task "${nextTask.taskId}" is now ready`,
-            message: unblockBody,
-            workflowId: workflow.workflowId,
-            taskId: nextTask.taskId,
-            files: updatedTask.files,
-          });
-          notifications.push(unblockDelivered.message);
-        } else {
-          const unblockMsg = this.manager.store.appendPeerMessage({
-            from: updatedBy,
-            to: nextTask.assignee,
-            kind: "sync",
-            priority: "high",
-            title: `[Workflow ${workflow.workflowId}] Task "${nextTask.taskId}" is now ready`,
-            message: unblockBody,
-            workflowId: workflow.workflowId,
-            taskId: nextTask.taskId,
-            files: updatedTask.files,
-            deliveryStatus: "queued",
-          });
-          this.peerEvents.emit("message", unblockMsg);
-          notifications.push(unblockMsg);
-        }
+        const unblockMsg = await deliverWorkflowAlert({
+          targetPeer: nextTask.assignee,
+          kind: "sync",
+          title: `[Workflow ${workflow.workflowId}] Task "${nextTask.taskId}" is now ready`,
+          message: unblockBody,
+          taskId: nextTask.taskId,
+          files: updatedTask.files,
+        });
+        notifications.push(unblockMsg);
       }
     }
 
@@ -1939,52 +2522,74 @@ export class BridgeCore {
     };
   }
 
+  private readClaudePeerBusFallbackContext(canonical: string, turnLimit: number): SessionContextPacket {
+    const peer = this.manager.store.readState().peers[canonical];
+    const peerIdShort = canonical.replace(/^claude:/, "").slice(0, 8);
+    const { messages } = this.manager.store.listPeerMessages({ targetPeer: canonical, limit: turnLimit * 2 });
+    const { messages: sent } = this.manager.store.listPeerMessages({ fromPeer: canonical, limit: turnLimit * 2 });
+    const combined = [...messages, ...sent]
+      .filter((m, idx, arr) => arr.findIndex((x) => x.id === m.id) === idx)
+      .sort((a, b) => a.seq - b.seq)
+      .slice(-turnLimit);
+    const recentTurns: SessionContextTurn[] = combined.map((m) => ({
+      turnId: `pmsg_${m.seq}`,
+      user: m.to === canonical ? `[${m.from} → ${m.kind}] ${m.title}\n${m.message}` : "",
+      assistant: m.from === canonical ? `[→ ${m.to} / ${m.kind}] ${m.title}\n${m.message}` : "",
+      files: m.files,
+    }));
+    const modifiedFiles = Array.from(new Set(combined.flatMap((m) => m.files ?? [])));
+    const title = peer?.title || canonical;
+    const summaryLines = [
+      `來源平台：Claude Desktop (${canonical})`,
+      `標題：${title}`,
+      peer?.cwd ? `工作目錄：${peer.cwd}` : "",
+      modifiedFiles.length > 0 ? `相關檔案：${modifiedFiles.join(", ")}` : "",
+      "",
+      `最近 ${recentTurns.length} 則同儕互動：`,
+      ...combined.map((m) => `- #${m.seq} [${m.kind}] ${m.from} → ${m.to} | ${m.title}: ${truncateText(m.message, 400)}`),
+    ].filter((l, idx) => l !== "" || idx >= 4);
+    return {
+      platform: "claude",
+      sessionId: canonical.replace(/^claude:/, ""),
+      shortId: peerIdShort,
+      title,
+      cwd: peer?.cwd ?? null,
+      status: peer ? "registered" : "standby",
+      recentTurns,
+      modifiedFiles,
+      recentInboxMessages: [],
+      handoffSummaryText: summaryLines.join("\n"),
+    };
+  }
+
   public async getSessionContext(sessionRef: string, turnLimit = 6): Promise<SessionContextPacket> {
     if (/^claude(:|$)/i.test(sessionRef.trim())) {
       const resolvedPeer = await this.resolvePeerAddress(sessionRef, { allowUnseenExplicit: true });
       const canonical = resolvedPeer.canonical;
-      const peer = this.manager.store.readState().peers[canonical];
-      const peerIdShort = canonical.replace(/^claude:/, "").slice(0, 8);
-      const { messages } = this.manager.store.listPeerMessages({ targetPeer: canonical, limit: turnLimit * 2 });
-      const { messages: sent } = this.manager.store.listPeerMessages({ fromPeer: canonical, limit: turnLimit * 2 });
-      const combined = [...messages, ...sent]
-        .filter((m, idx, arr) => arr.findIndex((x) => x.id === m.id) === idx)
-        .sort((a, b) => a.seq - b.seq)
-        .slice(-turnLimit);
-      const recentTurns: SessionContextTurn[] = combined.map((m) => ({
-        turnId: `pmsg_${m.seq}`,
-        user: m.to === canonical ? `[${m.from} → ${m.kind}] ${m.title}\n${m.message}` : "",
-        assistant: m.from === canonical ? `[→ ${m.to} / ${m.kind}] ${m.title}\n${m.message}` : "",
-        files: m.files,
-      }));
-      const modifiedFiles = Array.from(new Set(combined.flatMap((m) => m.files ?? [])));
-      const title = peer?.title || canonical;
-      const summaryLines = [
-        `來源平台：Claude Desktop (${canonical})`,
-        `標題：${title}`,
-        peer?.cwd ? `工作目錄：${peer.cwd}` : "",
-        modifiedFiles.length > 0 ? `相關檔案：${modifiedFiles.join(", ")}` : "",
-        "",
-        `最近 ${recentTurns.length} 則同儕互動：`,
-        ...combined.map((m) => `- #${m.seq} [${m.kind}] ${m.from} → ${m.to} | ${m.title}: ${truncateText(m.message, 400)}`),
-      ].filter((l, idx) => l !== "" || idx >= 4);
-      return {
-        platform: "claude",
-        sessionId: canonical.replace(/^claude:/, ""),
-        shortId: peerIdShort,
-        title,
-        cwd: peer?.cwd ?? null,
-        status: peer ? "registered" : "standby",
-        recentTurns,
-        modifiedFiles,
-        recentInboxMessages: [],
-        handoffSummaryText: summaryLines.join("\n"),
-      };
+      const rawId = canonical.replace(/^claude:/, "");
+      const boundId = this.manager.store.getClaudeAliasBinding(canonical)?.sessionId;
+      const diskTranscript =
+        readClaudeSessionTranscript(rawId, turnLimit, this.env, this.manager.store) ??
+        (boundId ? readClaudeSessionTranscript(boundId, turnLimit, this.env, this.manager.store) : null);
+      if (diskTranscript) {
+        return diskTranscript;
+      }
+      return this.readClaudePeerBusFallbackContext(canonical, turnLimit);
     }
 
     const resolved = await this.resolveAnySessionRef(sessionRef);
     if (resolved.platform === "agy") {
       return readAgyConversationTranscript(resolved.id, turnLimit, this.env, this.manager.store);
+    }
+    if (resolved.platform === "claude") {
+      const diskTranscript = readClaudeSessionTranscript(
+        resolved.id,
+        turnLimit,
+        this.env,
+        this.manager.store,
+      );
+      if (diskTranscript) return diskTranscript;
+      return this.readClaudePeerBusFallbackContext(`claude:${resolved.id}`, turnLimit);
     }
 
     const transcript = await this.manager.getSessionTranscript(resolved.id, turnLimit);
@@ -2061,6 +2666,7 @@ export class BridgeCore {
     sendResult?: SendMessageResult;
     agyConversation?: TriggerAgyConversationResult;
     agyWake?: AgyWakeResult;
+    claudeWake?: ClaudeWakeResult;
     delivery?: SendPeerMessageResult["delivery"];
     messageId?: string;
     handoffBrief: string;
@@ -2099,7 +2705,9 @@ export class BridgeCore {
         ? opts.targetSession.trim().startsWith("claude:")
           ? opts.targetSession.trim()
           : `claude:${opts.targetSession.trim()}`
-        : "claude";
+        : opts.createNew === true
+          ? "new:claude"
+          : "claude";
       const peerResult = await this.sendPeerMessage({
         fromSession: `${context.platform}:${context.sessionId}`,
         to: claudeTarget,
@@ -2108,6 +2716,11 @@ export class BridgeCore {
         kind: "handoff",
         priority: "high",
         files: context.modifiedFiles.length > 0 ? context.modifiedFiles : undefined,
+        cwd: opts.cwd ?? context.cwd ?? undefined,
+        model: opts.model,
+        effort: opts.effort,
+        sandbox: opts.sandbox ?? (opts.action === "review" ? "read-only" : undefined),
+        waitSeconds: opts.waitSeconds,
       });
       return {
         ok: true,
@@ -2116,6 +2729,10 @@ export class BridgeCore {
         sourceSessionId: context.sessionId,
         targetPlatform: "claude",
         targetSessionId: peerResult.targetPeer.replace(/^claude:/, ""),
+        model: peerResult.claudeWake?.model,
+        effort: peerResult.claudeWake?.effort,
+        claudeWake: peerResult.claudeWake,
+        delivery: peerResult.delivery,
         messageId: peerResult.message.id,
         handoffBrief,
       };
@@ -2149,26 +2766,27 @@ export class BridgeCore {
         };
       }
 
-      const agyConversation = await triggerAgyConversation(
-        {
-          title: `[${actionLabel}] ${context.title}`,
-          promptText: handoffBrief,
-          tags: ["hoshi-flow", opts.action],
-          model: opts.model,
-          cwd: opts.cwd ?? context.cwd ?? undefined,
-        },
-        this.env,
-        this.manager.store,
-      );
+      const peerResult = await this.sendPeerMessage({
+        fromSession: `${context.platform}:${context.sessionId}`,
+        to: "new:agy",
+        title: `[${actionLabel}] ${context.title}`,
+        message: handoffBrief,
+        kind: "handoff",
+        priority: "high",
+        files: context.modifiedFiles.length > 0 ? context.modifiedFiles : undefined,
+        model: opts.model,
+        cwd: opts.cwd ?? context.cwd ?? undefined,
+      });
       return {
         ok: true,
         action: opts.action,
         sourcePlatform: context.platform,
         sourceSessionId: context.sessionId,
         targetPlatform: "agy",
-        targetSessionId: agyConversation.conversationId,
-        agyConversation,
-        messageId: inboxMsg.id,
+        targetSessionId: peerResult.agyConversation?.conversationId,
+        agyConversation: peerResult.agyConversation,
+        delivery: peerResult.delivery,
+        messageId: peerResult.message.id,
         handoffBrief,
       };
     }
@@ -2342,6 +2960,10 @@ export class BridgeCore {
       agyLsConnected: boolean;
       agyLsSource: "env" | AgyLsRuntimeInfo["source"] | null;
       agyLsAddress: string | null;
+      claudeWakeAvailable: boolean;
+      claudeBinary: string | null;
+      claudeVersion: string | null;
+      claudeBinarySource: string | null;
     };
   } {
     let ackedCount = 0;
@@ -2356,6 +2978,7 @@ export class BridgeCore {
       limit: opts.limit ?? 50,
     });
     const lsConn = resolveAgyLsConnection(this.env, this.manager.store);
+    const claudeStatus = this.claudeManager.getStatus();
     return {
       messages,
       lastSeq,
@@ -2371,6 +2994,10 @@ export class BridgeCore {
         agyLsConnected: lsConn !== null,
         agyLsSource: lsConn?.source ?? null,
         agyLsAddress: lsConn?.lsAddress ?? null,
+        claudeWakeAvailable: claudeStatus.available,
+        claudeBinary: claudeStatus.binary,
+        claudeVersion: claudeStatus.version,
+        claudeBinarySource: claudeStatus.source,
       },
     };
   }
@@ -2397,8 +3024,10 @@ export class BridgeCore {
     this.manager.store.expireStalePendingQuestions();
     this.manager.store.cleanupAllArchivedWorkflows();
     const agyConversations = await this.listAgyConversations({ limit: 15 }).catch(() => []);
+    const claudeSessions = this.listClaudeSessions({ limit: 15 });
     const state = this.manager.store.readState();
     const lsConn = resolveAgyLsConnection(this.env, this.manager.store);
+    const claudeStatus = this.claudeManager.getStatus();
     return {
       generatedAt: new Date().toISOString(),
       bridgeStatus: {
@@ -2411,11 +3040,16 @@ export class BridgeCore {
         agyLsConnected: lsConn !== null,
         agyLsSource: lsConn?.source === "env" ? "mcp_env" : (lsConn?.source ?? null),
         agyLsAddress: lsConn?.lsAddress ?? null,
+        claudeWakeAvailable: claudeStatus.available,
+        claudeBinary: claudeStatus.binary,
+        claudeVersion: claudeStatus.version,
+        claudeBinarySource: claudeStatus.source,
         lastError,
       },
       roleBindings: state.roleBindings,
       sessions,
       agyConversations,
+      claudeSessions,
       pendingRequests: this.manager.listPendingRequests(),
       inbox: state.inbox.slice(-60).reverse(),
       peers: this.manager.store.listPeers(),

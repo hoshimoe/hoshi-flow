@@ -165,7 +165,8 @@ export class HoshiFlowAgySidecar {
       const candidates = state.peerMessages.filter((msg) => {
         if (msg.deliveryStatus !== "queued") return false;
         if (msg.noAutoWake) return false;
-        if (!msg.to.startsWith("agy:")) return false;
+        const isAgyTarget = msg.to.startsWith("agy:") || msg.to === "new:agy";
+        if (!isAgyTarget) return false;
         if (msg.from === msg.to) return false;
         if (this.attemptedMessageIds.has(msg.id)) return false;
         const createdMs = Date.parse(msg.createdAt);
@@ -178,8 +179,44 @@ export class HoshiFlowAgySidecar {
         const claimed = this.store.claimPeerMessageForLiveWake(candidate.id, candidate.to);
         if (!claimed) continue;
 
-        const convId = claimed.to.slice("agy:".length);
         const formatted = formatAgyPeerWakeContent(claimed);
+        if (claimed.to === "new:agy") {
+          const created = await triggerAgyConversation(
+            {
+              title: `[Hoshi Flow] ${claimed.title}`,
+              promptText: formatted.content,
+              tags: ["hoshi-flow", claimed.kind, ...(claimed.workflowId ? [claimed.workflowId] : [])],
+              skipSidecar: true,
+            },
+            this.env,
+            this.store,
+          );
+          if (created.created && created.conversationId) {
+            const spawnedPeer = `agy:${created.conversationId}`;
+            this.store.upsertPeer({
+              peerId: spawnedPeer,
+              platform: "agy",
+              sessionId: created.conversationId,
+              shortId: created.conversationId.slice(0, 8),
+              title: claimed.title,
+              workflowIds: claimed.workflowId ? [claimed.workflowId] : undefined,
+            });
+            this.store.updatePeerMessageDelivery(claimed.id, {
+              deliveryStatus: "delivered_live",
+              deliveredTo: Array.from(new Set(["new:agy", spawnedPeer])),
+            });
+            wokenCount += 1;
+          } else {
+            this.store.updatePeerMessageDelivery(claimed.id, {
+              deliveryStatus: "queued",
+              deliveredTo: null,
+              deliveredAt: null,
+            });
+          }
+          continue;
+        }
+
+        const convId = claimed.to.slice("agy:".length);
         const wakeRes = await wakeAgyConversation(
           {
             conversationId: convId,

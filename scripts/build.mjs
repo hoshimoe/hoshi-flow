@@ -75,6 +75,28 @@ await esbuild.build({
   sourcemap: false,
 });
 
+// 4c. Bundle Claude Code lifecycle hook (SessionStart / UserPromptSubmit / Stop)
+await esbuild.build({
+  entryPoints: [path.join(rootDir, "src", "hooks", "claudeHook.ts")],
+  outfile: path.join(distDir, "hoshi-flow-claude-hook.mjs"),
+  bundle: true,
+  platform: "node",
+  target: "node22",
+  format: "esm",
+  sourcemap: false,
+});
+
+// 4d. Bundle Codex lifecycle hook (SessionStart / UserPromptSubmit / Stop)
+await esbuild.build({
+  entryPoints: [path.join(rootDir, "src", "hooks", "codexHook.ts")],
+  outfile: path.join(distDir, "hoshi-flow-codex-hook.mjs"),
+  bundle: true,
+  platform: "node",
+  target: "node22",
+  format: "esm",
+  sourcemap: false,
+});
+
 // 5. Bundle MCP App UI into a single CSP-compliant self-contained HTML document
 const uiJsResult = await esbuild.build({
   entryPoints: [path.join(rootDir, "src", "ui", "app.ts")],
@@ -115,6 +137,8 @@ const stats = [
   "hoshi-flow-claude-mcp.mjs",
   "hoshi-flow-hook.mjs",
   "hoshi-flow-sidecar.mjs",
+  "hoshi-flow-claude-hook.mjs",
+  "hoshi-flow-codex-hook.mjs",
   path.join("ui", "app.html"),
 ].map((rel) => {
   const full = path.join(distDir, rel);

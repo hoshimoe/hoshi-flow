@@ -133,12 +133,21 @@ npm run install:plugins
 
 *(If using `hoshi-build`: `hoshi setup && hoshi test && hoshi run install-plugins`.)*
 
+### Codex account changes and updates
+
+The AGY bridge checks the file metadata of `CODEX_HOME/auth.json` every five seconds while idle and before dispatch. It restarts its Codex child on change without reading tokens. If a turn is running, retry after it finishes. OS keychain-only changes require a manual restart. With AGY running, use `npm run restart:agy` to reload this MCP server and verify its new process and version. This can interrupt active work.
+
+To opt in to automatic runtime updates, run `npm run restart:agy -- --auto-update`. The AGY bridge checks the latest stable GitHub release at startup and every six hours. It verifies the GitHub SHA-256 digest before replacing existing local AGY, Codex and Claude bundles. AGY reloads the bridge, other processes use the new files on next start. Remove `~/.hoshi-flow/auto-update.enabled` to disable updates.
+
 ---
 
 ## What Works Out of the Box
 
-- **AGY ↔ Codex ↔ Claude Desktop**: Talk across any combination of the three tools in plain language — including **AGY ↔ AGY** and **Codex ↔ Codex** same-origin collaboration.
-- **Automatic Idle AGY Wakeup & Spawn**: When Codex, Claude Desktop, or another AGY chat sends a message to an existing AGY session ID (or asks for a new AGY chat), Hoshi Flow automatically wakes or creates it via Antigravity's local `peer-bus` sidecar — with lifecycle hooks as seamless fallback.
+- **AGY ↔ Codex ↔ Claude Desktop / Code**: Talk across any combination of the three tools in plain language — including **AGY ↔ AGY**, **Codex ↔ Codex**, and **Claude ↔ Claude** same-origin collaboration.
+- **Unified Automatic Wakeup Across All 3 Platforms**:
+  - **AGY**: Automatically wakes idle AGY chats (`agy:<id>`) or spawns new ones (`new:agy`) via Antigravity's bundled `peer-bus` sidecar (`agentapi` / `ConversationService`), with lifecycle hooks as fallback.
+  - **Claude Desktop / Claude Code**: Delivers immediately to active long-poll waiters or automatically wakes idle Claude sessions (`claude:desktop`, `claude:<uuid>`, `new:claude`) via local or Claude Desktop's bundled Claude Code CLI (`--session-id` / `--resume`) with automatic reply wake-back and Claude Code lifecycle hooks (`SessionStart` / `UserPromptSubmit` / `Stop`).
+  - **Codex**: Live `turn/start` or `turn/steer` via Codex App Server — works both through the live hub and in offline standalone mode.
 - **Independent Roles (`dev` / `review` / `test`)**: Keep implementation (`workspace-write`) separate from code review (`read-only`, default `gpt-6.2-astra / xhigh`) and testing, with natural-language model/effort overrides (`6astra`, `6.2astra`, `6.2sol`).
 - **Multi-Step Workflows**: Ask the AI to run a `feature_dev`, `bugfix`, or `parallel_review` workflow — finished tasks automatically bundle modified files & summaries and wake the next stage.
 - **Interactive 4-Language Console**: Built-in MCP App dashboard (English, 繁體中文, 简体中文, 日本語) running locally with zero external network requests.
@@ -157,8 +166,8 @@ Agents pick these automatically from your natural-language prompt — you never 
 | `agy:<id or prefix>` | Existing AGY conversation | Immediately wakes idle AGY chat via bundled `peer-bus` sidecar / `agentapi`; falls back to lifecycle hooks (`SessionStart` / `PreInvocation` / `Stop`). |
 | `codex:<id or prefix>` | Existing Codex thread | Live `turn/start`, or automatic `turn/steer` if already running. |
 | `dev` / `review` / `test` | Codex role channels | Routes to the bound role session (or starts one with preset sandbox & effort). |
-| `claude:desktop` / `claude:<id>` | Claude Desktop session | Queued on shared Peer Bus and readable live or via embedded MCP App UI. |
-| `new:agy` / `new:codex` | Start a fresh session | Spawns a brand-new AGY conversation or Codex thread automatically. |
+| `claude:desktop` / `claude:<id>` | Claude Desktop / Code session | Delivers immediately to active long-poll waiters, or automatically wakes local / Claude Desktop bundled Claude Code CLI (`--session-id` / `--resume`) and forwards replies back to the sender; Claude Code hooks act as fallback. |
+| `new:agy` / `new:codex` / `new:claude` | Start a fresh session | Spawns a brand-new AGY conversation, Codex thread, or Claude session automatically. |
 | `workflow:<wfId>` / `broadcast` | Group / broadcast channel | Syncs progress across workflow participants or all active peers. |
 
 **Default Codex Role Presets** (override precedence: per-call `effort` → model default → role default → built-in preset):
@@ -172,7 +181,7 @@ Agents pick these automatically from your natural-language prompt — you never 
 **MCP Tools**:
 - Peer messaging: `send_peer_message`, `get_peer_messages`
 - Workflows: `create_workflow`, `get_workflow`, `dispatch_workflow_task`, `update_workflow_task`
-- Codex dispatch & handoff: `list_sessions`, `send_message`, `get_reply`, `interrupt_session`, `bind_role_session`, `list_agy_conversations`, `get_session_context`, `handoff_session`, `archive_session`, `unarchive_session`, `configure_model_defaults`, `respond_codex_request`
+- Codex dispatch & handoff: `list_sessions`, `send_message`, `get_reply`, `interrupt_session`, `bind_role_session`, `list_agy_conversations`, `list_claude_sessions`, `get_session_context`, `handoff_session`, `archive_session`, `unarchive_session`, `configure_model_defaults`, `respond_codex_request`
 - Console UI: `open_bridge_panel`
 
 </details>
@@ -185,9 +194,10 @@ Agents pick these automatically from your natural-language prompt — you never 
   - Loopback-only HTTP MCP (`127.0.0.1` / `::1` / `localhost`) with per-run 48-hex Bearer auth (`timingSafeEqual`) and `0600` file permissions (`runtime.json`, `agy-ls.json`).
   - Secrets are never written into `state.json`, dashboard snapshots, or hook outputs.
   - Self-contained MCP App UI (`default-src 'none'`, zero external network requests).
+- **Automatic Claude Wakeup (`ClaudeSessionManager` + Claude Code Hooks)**: Targets like `claude:desktop`, `claude:<uuid>`, or `new:claude` first check for an active `get_peer_messages` long-poll waiter (`live_waiter`), and otherwise automatically discover the local or Claude Desktop bundled `claude` CLI (`--session-id` / `--resume`) with stdin prompt piping, per-session serialization, sandbox-aware permission flags, and automatic reply wake-back to the sender. `npm run install:plugins` also wires `hoshi_flow` MCP and `SessionStart`/`UserPromptSubmit`/`Stop` hooks into `~/.claude.json` & `~/.claude/settings.json`.
 - **CI & Automated Releases**:
   - [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs `typecheck`, `build`, `test`, and packaging on `ubuntu-latest` and `windows-latest` (Node 22).
-  - [`.github/workflows/release.yml`](./.github/workflows/release.yml) builds all 6 bundles (`hoshi-flow-server.mjs`, `hoshi-flow-codex-mcp.mjs`, `hoshi-flow-claude-mcp.mjs`, `hoshi-flow-hook.mjs`, `hoshi-flow-sidecar.mjs`, `ui/app.html`) and publishes `.zip`, `.mcpb`, and `SHA256SUMS.txt` when pushing a tag (e.g. `git tag v0.4.2 && git push origin v0.4.2`).
+  - [`.github/workflows/release.yml`](./.github/workflows/release.yml) builds all 8 bundles (`hoshi-flow-server.mjs`, `hoshi-flow-codex-mcp.mjs`, `hoshi-flow-claude-mcp.mjs`, `hoshi-flow-hook.mjs`, `hoshi-flow-sidecar.mjs`, `hoshi-flow-claude-hook.mjs`, `hoshi-flow-codex-hook.mjs`, `ui/app.html`) and publishes `.zip`, `.mcpb`, and `SHA256SUMS.txt` when pushing a tag (e.g. `git tag v0.5.1 && git push origin v0.5.1`).
 
 </details>
 

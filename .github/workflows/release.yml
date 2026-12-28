@@ -38,6 +38,8 @@ jobs:
 
       - name: Resolve and validate release version
         id: meta
+        env:
+          DISPATCH_TAG: ${{ inputs.tag }}
         shell: bash
         run: |
           PKG_VERSION=$(node -p "require('./package.json').version")
@@ -49,8 +51,12 @@ jobs:
               exit 1
             fi
           else
-            INPUT_TAG="${{ inputs.tag }}"
+            INPUT_TAG="$DISPATCH_TAG"
             TAG_NAME="${INPUT_TAG:-v${PKG_VERSION}}"
+          fi
+          if [ "$TAG_NAME" != "v$PKG_VERSION" ]; then
+            echo "::error::Tag must match the package version."
+            exit 1
           fi
           echo "version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
@@ -82,12 +88,18 @@ jobs:
 
           Cross-agent workflow orchestration & same-origin peer messaging MCP App console for **Antigravity (AGY / Gemini)**, **OpenAI Codex**, and **Claude Desktop**.
 
+          ### Changes
+          - Codex login changes refresh the idle app-server automatically and are checked again at dispatch.
+          - Optional runtime updates cover the local AGY, Codex and Claude bundles. Run \`npm run restart:agy\` to reload just the AGY bridge.
+          - Includes Claude session wake, cross-client hooks and offline delivery improvements.
+
           ### Release Packages
           | Client | Asset | Install |
           |---|---|---|
           | **Claude Desktop** | \`hoshi-flow-v${VER}-claude-desktop.mcpb\` | Double-click the \`.mcpb\` file or install via Claude Desktop Settings → Extensions (1-click, includes embedded MCP App UI) |
           | **Antigravity (AGY)** | \`hoshi-flow-v${VER}-antigravity-plugin.zip\` | Extract \`hoshi-flow/\` into \`~/.gemini/config/plugins/\` (includes MCP App Server, \`sidecars/peer-bus\` automatic AGY wake/spawn, and \`hooks.json\` fallback) |
           | **OpenAI Codex (Desktop / CLI)** | \`hoshi-flow-v${VER}-codex-plugin.zip\` | Extract and run \`node install-codex-plugin.mjs\` to register \`hoshi-flow@hoshimoe-local\` |
+          | **Runtime update** | Runtime JSON (gzip) | For opt-in automatic updates through AGY |
           | **Checksums** | \`SHA256SUMS.txt\` | Verify integrity with \`sha256sum -c SHA256SUMS.txt\` |
 
           ### SHA-256 Checksums
@@ -107,4 +119,5 @@ jobs:
           files: |
             release/hoshi-flow-v*.zip
             release/hoshi-flow-v*.mcpb
+            release/*-runtime.json.gz
             release/SHA256SUMS.txt

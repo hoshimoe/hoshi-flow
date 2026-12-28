@@ -1,4 +1,6 @@
+import { version as flowVersion } from "../../package.json";
 import crypto from "node:crypto";
+import { CodexAuthChangedError } from "../codex/appServerClient.js";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -199,11 +201,34 @@ function registerCodexReverseTools(server: McpServer, core: BridgeCore): void {
   );
 
   server.registerTool(
+    "list_claude_sessions",
+    {
+      title: "列出 Claude 會話清單與 ID",
+      description: "列出本機 Claude Code / Claude Desktop 共享會話（claude:<uuid>）與已註冊 Claude 同儕。",
+      inputSchema: {
+        limit: z.number().int().min(1).max(100).optional(),
+        search_term: z.string().optional(),
+      },
+    },
+    async (args) => {
+      const sessions = core.listClaudeSessions({
+        limit: args.limit,
+        searchTerm: args.search_term,
+      });
+      const result = { sessions };
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        structuredContent: result as Record<string, unknown>,
+      };
+    },
+  );
+
+  server.registerTool(
     "get_session_context",
     {
       title: "讀取指定會話上下文",
       description:
-        "依完整 ID、前綴（至少 6 碼）、codex:<id>、agy:<id> 或角色（dev/review/test）讀取任意 Codex 或 AGY 會話的近期回合、修改檔案與交接摘要。",
+        "依完整 ID、前綴（至少 6 碼）、codex:<id>、agy:<id>、claude:<id> 或角色（dev/review/test）讀取任意 Codex、AGY 或 Claude 會話的近期回合、修改檔案與交接摘要。",
       inputSchema: {
         session_ref: z.string().min(1).describe("來源會話 ID、前綴或角色"),
         turn_limit: z.number().int().min(1).max(20).optional().describe("擷取最近回合數（預設 6）"),
@@ -306,9 +331,9 @@ function registerCodexReverseTools(server: McpServer, core: BridgeCore): void {
   server.registerTool(
     "send_peer_message",
     {
-      title: "同來源／跨平台傳訊與派發任務",
+      title: "同來源／跨平台傳訊與自動喚醒派發",
       description:
-        "向任意 Codex 會話（codex:<id> / dev / review / test / new:codex）、AGY 對話（agy:<id> / new:agy）、工作流頻道（workflow:<wfId>）或全體廣播（broadcast）傳送訊息、進度同步或任務。",
+        "向任意 Codex 會話（codex:<id> / dev / review / test / new:codex）、AGY 對話（agy:<id> / new:agy）、Claude 會話（claude:desktop / claude:<id> / new:claude）、工作流頻道（workflow:<wfId>）或全體廣播（broadcast）傳送訊息、進度同步或任務並自動喚醒。",
       inputSchema: {
         to: z.string().min(1),
         title: z.string().min(1),
@@ -683,7 +708,7 @@ export class CodexReverseHttpServer {
 
     // Unauthenticated health probe returns minimal non-sensitive status.
     if (req.method === "GET" && reqUrl.pathname === "/healthz") {
-      sendJson(res, 200, { ok: true, service: "hoshi-flow" });
+      sendJson(res, 200, { ok: true, service: "hoshi-flow", version: flowVersion });
       return;
     }
 
@@ -711,7 +736,7 @@ export class CodexReverseHttpServer {
 
         const mcpServer = new McpServer({
           name: "hoshi-flow-reverse",
-          version: "0.4.2",
+          version: flowVersion,
         });
         registerCodexReverseTools(mcpServer, this.core);
 
@@ -800,6 +825,14 @@ export class CodexReverseHttpServer {
             result = {
               conversations: await this.core.listAgyConversations({
                 limit: typeof args.limit === "number" ? args.limit : 15,
+                searchTerm: typeof args.search_term === "string" ? args.search_term : undefined,
+              }),
+            };
+            break;
+          case "list_claude_sessions":
+            result = {
+              sessions: this.core.listClaudeSessions({
+                limit: typeof args.limit === "number" ? args.limit : 20,
                 searchTerm: typeof args.search_term === "string" ? args.search_term : undefined,
               }),
             };
@@ -1044,6 +1077,15 @@ export class CodexReverseHttpServer {
         }
         sendJson(res, 200, { ok: true, result });
       } catch (err) {
+        if (err instanceof CodexAuthChangedError) {
+          // The bridge is reachable. A transport failure would make reverse
+          // clients silently retry via offline wake or queue the same input.
+          sendJson(res, 200, {
+            ok: true,
+            result: { ok: false, code: "codex_login_changed", error: err.message, retryable: true },
+          });
+          return;
+        }
         sendJson(res, 500, {
           ok: false,
           error: err instanceof Error ? err.message : String(err),

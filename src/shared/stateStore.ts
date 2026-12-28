@@ -9,6 +9,7 @@ import type {
   BridgeMessageKind,
   BridgeMessageSource,
   BridgeStateFile,
+  ClaudeAliasBinding,
   PeerDeliveryStatus,
   PeerMessage,
   PeerMessageKind,
@@ -52,6 +53,7 @@ function defaultState(): BridgeStateFile {
     peers: {},
     peerMessages: [],
     workflows: {},
+    claudeAliasBindings: {},
   };
 }
 
@@ -210,6 +212,7 @@ export class StateStore {
         peers: parsed.peers ?? {},
         peerMessages: Array.isArray(parsed.peerMessages) ? parsed.peerMessages : [],
         workflows: parsed.workflows ?? {},
+        claudeAliasBindings: parsed.claudeAliasBindings ?? {},
         uiLocale:
           parsed.uiLocale === "zh-TW" ||
           parsed.uiLocale === "zh-CN" ||
@@ -586,6 +589,29 @@ export class StateStore {
     return Object.values(this.readState().peers).sort((a, b) =>
       b.lastSeenAt.localeCompare(a.lastSeenAt),
     );
+  }
+
+  public getClaudeAliasBinding(aliasPeerId: string): ClaudeAliasBinding | undefined {
+    const key = aliasPeerId.trim().toLowerCase();
+    return this.readState().claudeAliasBindings?.[key];
+  }
+
+  public setClaudeAliasBinding(aliasPeerId: string, sessionId: string, cwd?: string): ClaudeAliasBinding {
+    const key = aliasPeerId.trim().toLowerCase();
+    return this.mutateState((state) => {
+      if (!state.claudeAliasBindings) state.claudeAliasBindings = {};
+      const entry: ClaudeAliasBinding = {
+        sessionId,
+        cwd: cwd?.trim() || state.claudeAliasBindings[key]?.cwd,
+        updatedAt: new Date().toISOString(),
+      };
+      state.claudeAliasBindings[key] = entry;
+      return entry;
+    });
+  }
+
+  public findPeerMessageById(messageId: string): PeerMessage | undefined {
+    return this.readState().peerMessages.find((m) => m.id === messageId);
   }
 
   private doesMessageMatchTarget(

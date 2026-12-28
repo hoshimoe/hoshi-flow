@@ -1,3 +1,4 @@
+import { version as flowVersion } from "../../package.json";
 import {
   App,
   applyDocumentTheme,
@@ -73,7 +74,7 @@ const TAB_ICONS: Record<ActiveTab, IconName> = {
 
 const FALLBACK_EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh"];
 
-const app = new App({ name: "hoshi-flow-ui", version: "0.4.2" }, {});
+const app = new App({ name: "hoshi-flow-ui", version: flowVersion }, {});
 
 let currentLocale: UiLocale = detectInitialLocale();
 let localeUserOverride = false;
@@ -684,15 +685,17 @@ function renderSessionList(): void {
               : "";
       const statusLabel = s.archived
         ? tr("statusArchived")
-        : s.turnStatus === "inProgress"
-          ? tr("statusRunning")
-          : s.turnStatus === "completed"
-            ? tr("statusCompleted")
-            : s.turnStatus === "failed"
-              ? tr("statusFailed")
-              : s.loaded
-                ? s.status
-                : tr("statusStandbyShort");
+        : s.externalWriter && s.turnStatus === "inProgress"
+          ? tr("statusExternalRunning")
+          : s.turnStatus === "inProgress"
+            ? tr("statusRunning")
+            : s.turnStatus === "completed"
+              ? tr("statusCompleted")
+              : s.turnStatus === "failed"
+                ? tr("statusFailed")
+                : s.loaded
+                  ? s.status
+                  : tr("statusStandbyShort");
 
       const roleClass = s.role ? `role-${s.role}` : "role";
       return `
@@ -1489,9 +1492,11 @@ function syncPeerTargetsDatalist(): void {
     "review",
     "test",
     "claude:desktop",
+    "new:claude",
     "broadcast",
     "new:codex",
     "new:agy",
+    ...(dashboard.claudeSessions ?? []).slice(0, 15).map((s) => `claude:${s.sessionId}`),
     ...(dashboard.peers ?? []).filter((p) => p.platform === "claude").map((p) => p.peerId),
     ...(dashboard.workflows ?? []).map((w) => `workflow:${w.workflowId}`),
     ...(dashboard.agyConversations ?? []).map((c) => `agy:${c.conversationId}`),
@@ -1757,8 +1762,11 @@ function renderSettings(): void {
   const modelsCount = $("models-count");
 
   const codexConnected = Boolean(dashboard?.bridgeStatus.connected);
+  const agyLsConnected = Boolean(dashboard?.bridgeStatus.agyLsConnected);
+  const claudeWakeReady = Boolean(dashboard?.bridgeStatus.claudeWakeAvailable);
+  const claudeVersion = dashboard?.bridgeStatus.claudeVersion;
   const claudePeers = (dashboard?.peers ?? []).filter((p) => p.platform === "claude");
-  const claudeConnected = claudePeers.length > 0;
+  const claudeConnected = claudeWakeReady || claudePeers.length > 0;
   hubEl.innerHTML = `
     <div class="hub-block">
       <div class="hub-block-label">${icon("globe", 13)}<span>${escapeHtml(tr("languageLabel"))}</span></div>
@@ -1782,7 +1790,7 @@ function renderSettings(): void {
             <span class="agent-badge-ico agy">${icon("agentAgy", 13)}</span>
             <span>Antigravity (AGY / Gemini)</span>
           </span>
-          <span class="pill done">${escapeHtml(tr("agentStatusConnected"))}</span>
+          <span class="pill done">${escapeHtml(agyLsConnected ? tr("agentStatusAutoWake") : tr("agentStatusConnected"))}</span>
         </div>
         <div class="agent-row">
           <span class="agent-id">
@@ -1794,9 +1802,9 @@ function renderSettings(): void {
         <div class="agent-row">
           <span class="agent-id">
             <span class="agent-badge-ico claude">${icon("agentClaude", 13)}</span>
-            <span>Claude Desktop (MCPB)</span>
+            <span>Claude Desktop / Code${claudeVersion ? ` (${escapeHtml(claudeVersion)})` : ""}</span>
           </span>
-          <span class="pill ${claudeConnected ? "done" : "role"}">${escapeHtml(claudeConnected ? tr("agentStatusConnected") : tr("agentStatusStandby"))}</span>
+          <span class="pill ${claudeConnected ? "done" : "role"}">${escapeHtml(claudeWakeReady ? tr("agentStatusAutoWake") : claudeConnected ? tr("agentStatusConnected") : tr("agentStatusStandby"))}</span>
         </div>
       </div>
     </div>

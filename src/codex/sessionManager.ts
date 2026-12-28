@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import { triggerAgyConversation } from "../shared/agyConversations.js";
+import { inspectCodexExternalTurn } from "../shared/codexRollout.js";
 import { defaultSessionTitle, getRoleLabel, isSessionRole, resolveRoleConfig } from "../shared/roles.js";
 import { StateStore } from "../shared/stateStore.js";
 import type {
@@ -24,6 +25,7 @@ import type {
 } from "../shared/types.js";
 import {
   CodexAppServerClient,
+  CodexAuthChangedError,
   INTERACTIVE_SOURCE_KINDS,
   type CodexThread,
   type CodexTurn,
@@ -146,6 +148,19 @@ export const BRIDGE_DYNAMIC_TOOLS: DynamicToolFunctionSpec[] = [
   },
   {
     type: "function",
+    name: "list_claude_sessions",
+    description:
+      "List local Claude Code / Claude Desktop sessions (claude:<uuid>) and registered Claude peers.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "number", description: "Max Claude sessions to return (default 20)." },
+        search_term: { type: "string", description: "Optional title/ID/cwd filter." },
+      },
+    },
+  },
+  {
+    type: "function",
     name: "handoff_session",
     description:
       "Hand off, resume, or trigger an independent review based on any source Codex or AGY session ID.",
@@ -194,11 +209,11 @@ export const BRIDGE_DYNAMIC_TOOLS: DynamicToolFunctionSpec[] = [
     type: "function",
     name: "send_peer_message",
     description:
-      "Send a message, progress sync, task, blocker, or reply to ANY peer conversation/session: same-origin Codex (codex:<id>, dev/review/test, new:codex), Antigravity (agy:<id>, new:agy), Claude Desktop (claude:desktop, claude:<id>), workflow broadcast (workflow:<wfId>), or broadcast.",
+      "Send a message, progress sync, task, blocker, or reply to ANY peer conversation/session with automatic live wake: same-origin Codex (codex:<id>, dev/review/test, new:codex), Antigravity (agy:<id>, new:agy), Claude (claude:desktop, claude:<id>, new:claude), workflow broadcast (workflow:<wfId>), or broadcast.",
     inputSchema: {
       type: "object",
       properties: {
-        to: { type: "string", description: "Target peer (agy:<id>, codex:<id>, claude:<id>, claude:desktop, 6+ char prefix, dev/review/test, workflow:<wfId>, broadcast, new:codex, new:agy)." },
+        to: { type: "string", description: "Target peer (agy:<id>, codex:<id>, claude:<id>, claude:desktop, 6+ char prefix, dev/review/test, workflow:<wfId>, broadcast, new:codex, new:agy, new:claude)." },
         title: { type: "string", description: "Short summary title." },
         message: { type: "string", description: "Message, progress report, or task instructions." },
         kind: { type: "string", enum: ["message", "task", "progress", "sync", "handoff", "blocker", "reply"] },
@@ -209,9 +224,11 @@ export const BRIDGE_DYNAMIC_TOOLS: DynamicToolFunctionSpec[] = [
         files: { type: "array", items: { type: "string" } },
         reply_to_id: { type: "string" },
         requires_reply: { type: "boolean" },
-        deliver_live: { type: "boolean", description: "For Codex or existing AGY targets, immediately wake/dispatch/steer the target session (default true)." },
+        deliver_live: { type: "boolean", description: "Immediately wake/dispatch/steer the target AGY, Codex, or Claude session (default true)." },
+        cwd: { type: "string" },
         model: { type: "string" },
         effort: { type: "string", enum: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] },
+        sandbox: { type: "string", enum: ["read-only", "workspace-write", "danger-full-access"] },
       },
       required: ["to", "title", "message"],
     },
@@ -309,6 +326,7 @@ export const BRIDGE_DYNAMIC_TOOLS: DynamicToolFunctionSpec[] = [
 export interface DynamicBridgeDelegate {
   getSessionContext(sessionRef: string, turnLimit?: number): Promise<unknown>;
   listAgyConversations(opts?: { limit?: number; searchTerm?: string }): Promise<unknown>;
+  listClaudeSessions?(opts?: { limit?: number; searchTerm?: string }): unknown;
   handoffSession(opts: {
     sourceSession: string;
     action: "handoff" | "resume" | "review";
@@ -497,7 +515,9 @@ export class CodexSessionManager extends EventEmitter {
       this.handleNotification(notif);
     });
     this.client.on("disconnect", () => {
-      // Mark loaded sessions as unloaded when child exits unexpectedly.
+      // A replacement process has no loaded threads or idle timers.
+      for (const timer of this.idleTimers.values()) clearTimeout(timer);
+      this.idleTimers.clear();
       for (const live of this.liveSessions.values()) {
         live.loaded = false;
         if (live.turnStatus === "inProgress") {
@@ -607,6 +627,7 @@ export class CodexSessionManager extends EventEmitter {
         live.loaded = false;
         live.status = "notLoaded";
         live.activeTurnId = null;
+        if (live.turnStatus === "inProgress") live.turnStatus = "interrupted";
         this.pushEvent(live, "thread/closed", "Thread closed");
         this.emitSessionUpdate(threadId);
         break;
@@ -915,6 +936,16 @@ export class CodexSessionManager extends EventEmitter {
           });
           break;
         }
+        case "list_claude_sessions": {
+          if (!this.dynamicDelegate?.listClaudeSessions) {
+            throw new Error("Bridge Claude session delegate not initialized.");
+          }
+          result = await this.dynamicDelegate.listClaudeSessions({
+            limit: typeof args.limit === "number" ? args.limit : 20,
+            searchTerm: typeof args.search_term === "string" ? args.search_term : undefined,
+          });
+          break;
+        }
         case "handoff_session": {
           if (!this.dynamicDelegate) {
             throw new Error("Bridge handoff delegate not initialized.");
@@ -966,8 +997,10 @@ export class CodexSessionManager extends EventEmitter {
             replyToId: typeof args.reply_to_id === "string" ? args.reply_to_id : undefined,
             requiresReply: typeof args.requires_reply === "boolean" ? args.requires_reply : undefined,
             deliverLive: typeof args.deliver_live === "boolean" ? args.deliver_live : true,
+            cwd: typeof args.cwd === "string" ? args.cwd : undefined,
             model: typeof args.model === "string" ? args.model : undefined,
             effort: args.effort as ReasoningEffort | undefined,
+            sandbox: args.sandbox as SandboxMode | undefined,
           });
           break;
         }
@@ -1506,14 +1539,20 @@ export class CodexSessionManager extends EventEmitter {
       }
     }
 
+    // A failed lookup can fall back to another source. A rejected dispatch
+    // must stay rejected, not turn into "not found" and get queued for wake.
+    const emptyList = (err: unknown) => {
+      if (err instanceof CodexAuthChangedError) throw err;
+      return { data: [] as CodexThread[] };
+    };
     // Query active and archived Codex threads (fast indexed state DB lookup)
     const [activeRes, archivedRes] = await Promise.all([
       this.client
         .threadList({ limit: 100, archived: false, sourceKinds: INTERACTIVE_SOURCE_KINDS, useStateDbOnly: true })
-        .catch(() => ({ data: [] as CodexThread[] })),
+        .catch(emptyList),
       this.client
         .threadList({ limit: 100, archived: true, sourceKinds: INTERACTIVE_SOURCE_KINDS, useStateDbOnly: true })
-        .catch(() => ({ data: [] as CodexThread[] })),
+        .catch(emptyList),
     ]);
 
     const exactActive = (activeRes.data ?? []).find((t) => t.id.toLowerCase() === lower);
@@ -1552,7 +1591,10 @@ export class CodexSessionManager extends EventEmitter {
 
     // Fallback: if caller passed a full UUID not in the first 100 list page, verify via thread/read.
     if (/^[0-9a-f-]{32,}$/i.test(cleaned)) {
-      const readRes = await this.client.threadRead(cleaned, false).catch(() => null);
+      const readRes = await this.client.threadRead(cleaned, false).catch((err) => {
+        if (err instanceof CodexAuthChangedError) throw err;
+        return null;
+      });
       if (readRes?.thread?.id) {
         return { threadId: readRes.thread.id, archived: false, thread: readRes.thread };
       }
@@ -1702,11 +1744,42 @@ export class CodexSessionManager extends EventEmitter {
       }
     }
 
+    const codexHome = this.client.initializeResult?.codexHome || undefined;
+    const nowSec = Math.floor(Date.now() / 1000);
+    let externalProbeCount = 0;
+
     const addThread = (t: CodexThread, archived: boolean) => {
       const live = this.liveSessions.get(t.id);
       const role = this.store.getSessionRole(t.id);
       const isRoleBound = Boolean(role && state.roleBindings[role] === t.id);
       const isLoaded = loadedSet.has(t.id) || Boolean(live?.loaded);
+
+      // When a thread is not loaded in our own App Server, check rollout tail for recent threads
+      // so turns actively running in an external client (e.g., Codex Desktop) are not mislabeled as idle/unlocked.
+      let externalWriter = false;
+      let externalTurnId: string | null = null;
+      let externallyInProgress = false;
+      if (
+        !isLoaded &&
+        !archived &&
+        externalProbeCount < limit &&
+        (Boolean(t.path) || (t.updatedAt ?? 0) >= nowSec - 900)
+      ) {
+        externalProbeCount += 1;
+        const ext = inspectCodexExternalTurn({
+          threadId: t.id,
+          rolloutPath: t.path,
+          codexHome,
+        });
+        if (ext.externallyInProgress) {
+          externalWriter = true;
+          externallyInProgress = true;
+          externalTurnId = ext.turnId;
+        } else if (t.status?.type === "active") {
+          externalWriter = true;
+        }
+      }
+
       const replyPreview = live
         ? truncateText(
             live.finalAgentMessages.at(-1) || live.streamingText || t.preview || "",
@@ -1727,16 +1800,21 @@ export class CodexSessionManager extends EventEmitter {
         model: live?.model ?? t.model ?? null,
         effort: live?.effort ?? null,
         sandbox: state.sessionRoles[t.id]?.sandbox ?? null,
-        status: live?.loaded ? live.status : t.status?.type ?? "notLoaded",
-        turnStatus: live?.turnStatus ?? "idle",
-        activeTurnId: live?.activeTurnId ?? null,
-        lastTurnId: live?.lastTurnId ?? null,
+        status: live?.loaded
+          ? live.status
+          : externallyInProgress
+            ? "externalActive"
+            : t.status?.type ?? "notLoaded",
+        turnStatus: live?.turnStatus ?? (externallyInProgress ? "inProgress" : "idle"),
+        activeTurnId: live?.activeTurnId ?? externalTurnId,
+        lastTurnId: live?.lastTurnId ?? externalTurnId,
         lastReplyPreview: replyPreview,
         updatedAt: Math.max(t.updatedAt ?? 0, live?.updatedAt ?? 0),
         createdAt: t.createdAt,
         source: formatThreadSource(t.source),
         archived,
         loaded: isLoaded,
+        externalWriter: externalWriter || undefined,
         pendingRequestCount: pendingCountBySession.get(t.id) ?? 0,
         unreadInboxCount: unreadCountBySession.get(t.id) ?? 0,
       });
@@ -1801,7 +1879,21 @@ export class CodexSessionManager extends EventEmitter {
     return list.slice(0, limit);
   }
 
+  public readonly hasActiveWork = () => this.activePending.size > 0 ||
+    Array.from(this.liveSessions.values()).some((live) => live.turnStatus === "inProgress");
+
+  /** Refresh an idle bridge even before the next dispatch. A failed probe
+   * never disables the mandatory login check in sendMessage. */
+  public async syncLogin(): Promise<void> {
+    if (!this.client.isConnected || this.hasActiveWork()) return;
+    await this.client.withCurrentLogin(this.hasActiveWork, async () => undefined);
+  }
+
   public async sendMessage(opts: SendMessageOptions): Promise<SendMessageResult> {
+    return this.client.withCurrentLogin(this.hasActiveWork, () => this.dispatchMessage(opts));
+  }
+
+  private async dispatchMessage(opts: SendMessageOptions): Promise<SendMessageResult> {
     const mode: SendMode = opts.mode ?? "auto";
     const effectiveRole: SessionRole | undefined =
       opts.role ?? (mode === "review" ? "review" : undefined);
@@ -1894,13 +1986,15 @@ export class CodexSessionManager extends EventEmitter {
             effort: existingLive.effort ?? roleConfig.effort,
             reply,
           };
-        } catch {
+        } catch (err) {
+          if (err instanceof CodexAuthChangedError) throw err;
           // Turn likely finished between check and steer; fall through to start a new turn.
           existingLive.activeTurnId = null;
         }
       }
     }
 
+    const creatingThread = !targetId;
     let action: SendMessageResult["action"] = "started";
 
     if (!targetId) {
@@ -1930,9 +2024,6 @@ export class CodexSessionManager extends EventEmitter {
         await this.client.threadSetName(targetId, title).catch(() => undefined);
       }
 
-      if (effectiveRole && !opts.ephemeral) {
-        this.store.bindRole(effectiveRole, targetId, roleConfig.sandbox);
-      }
       if (opts.handoffFrom || (effectiveRole && opts.ephemeral)) {
         this.store.setSessionMeta(targetId, {
           role: effectiveRole,
@@ -1972,9 +2063,12 @@ export class CodexSessionManager extends EventEmitter {
     }
 
     const live = this.getOrCreateLive(targetId);
+    const boundRole = effectiveRole ?? this.store.getSessionRole(targetId);
+    const preserveUnboundModel =
+      action === "resumed" && !opts.model && !boundRole && !live.model;
     const effectiveModelForTurn = opts.model ? roleConfig.model : (live.model ?? roleConfig.model);
     const effectiveTurnConfig = resolveRoleConfig(
-      effectiveRole ?? this.store.getSessionRole(targetId),
+      boundRole,
       {
         model: effectiveModelForTurn,
         effort: opts.effort,
@@ -1987,7 +2081,7 @@ export class CodexSessionManager extends EventEmitter {
         roleDefaults: persistedState.roleDefaults,
       },
     );
-    live.model = effectiveTurnConfig.model;
+    live.model = preserveUnboundModel ? null : effectiveTurnConfig.model;
     live.effort = effectiveTurnConfig.effort;
 
     let turnId: string | null = null;
@@ -1999,23 +2093,23 @@ export class CodexSessionManager extends EventEmitter {
           : { type: "uncommittedChanges" });
       const rev = await this.client.reviewStart(targetId, target, "inline");
       turnId = rev.turn?.id ?? live.activeTurnId;
-      if (turnId) {
-        live.activeTurnId = turnId;
-        live.lastTurnId = turnId;
-      }
-      live.turnStatus = "inProgress";
       action = "review_started";
     } else {
       const startedTurn = await this.client.turnStart({
         threadId: targetId,
         text: opts.message,
         cwd: opts.cwd,
-        model: effectiveTurnConfig.model,
-        effort: effectiveTurnConfig.effort,
+        model: preserveUnboundModel ? undefined : effectiveTurnConfig.model,
+        effort: preserveUnboundModel && !opts.effort ? undefined : effectiveTurnConfig.effort,
         approvalPolicy: opts.approvalPolicy,
         approvalsReviewer: opts.approvalsReviewer,
       });
       turnId = startedTurn.turn?.id ?? live.activeTurnId;
+    }
+
+    // readline may deliver turn/started and turn/completed in the same chunk
+    // as the response, before this continuation. Preserve the newer state.
+    if (!turnId || live.lastTurnId !== turnId) {
       if (turnId) {
         live.activeTurnId = turnId;
         live.lastTurnId = turnId;
@@ -2026,6 +2120,11 @@ export class CodexSessionManager extends EventEmitter {
       live.error = null;
     }
 
+    // A login change between thread/start and turn/start must not displace
+    // the previous role with an empty thread.
+    if (creatingThread && effectiveRole && !opts.ephemeral) {
+      this.store.bindRole(effectiveRole, targetId, roleConfig.sandbox);
+    }
     this.emitSessionUpdate(targetId);
 
     const reply =
@@ -2121,19 +2220,58 @@ export class CodexSessionManager extends EventEmitter {
       };
     }
 
-    // Fallback: hydrate latest turn directly from Codex persistent history.
-    const transcript = await this.getSessionTranscript(targetId, 3);
-    const latest = opts.turnId
-      ? transcript.turns.find((t) => t.turnId === opts.turnId) ?? transcript.turns[0]
-      : transcript.turns[0];
+    // Fallback: hydrate latest turn directly from Codex persistent history,
+    // and cross-check rollout tail so an in-flight external client (e.g. Codex Desktop) turn
+    // is reported as "inProgress" instead of mislabeled as "interrupted".
+    const codexHome = this.client.initializeResult?.codexHome || undefined;
+    const readExternalTurnSnapshot = async () => {
+      const transcript = await this.getSessionTranscript(targetId, 3);
+      const latest = opts.turnId
+        ? transcript.turns.find((t) => t.turnId === opts.turnId) ?? transcript.turns[0]
+        : transcript.turns[0];
 
-    const turnStatus: TurnStatus =
-      latest?.status === "completed" ||
-      latest?.status === "interrupted" ||
-      latest?.status === "failed" ||
-      latest?.status === "inProgress"
-        ? latest.status
-        : "idle";
+      let turnStatus: TurnStatus =
+        latest?.status === "completed" ||
+        latest?.status === "interrupted" ||
+        latest?.status === "failed" ||
+        latest?.status === "inProgress"
+          ? latest.status
+          : "idle";
+
+      let externalWriter = false;
+      if (turnStatus === "interrupted" || turnStatus === "inProgress" || turnStatus === "idle") {
+        const ext = inspectCodexExternalTurn({
+          threadId: targetId,
+          rolloutPath: transcript.thread?.path,
+          codexHome,
+          turnId: latest?.turnId ?? opts.turnId,
+        });
+        if (ext.externallyInProgress && (turnStatus === "interrupted" || turnStatus === "inProgress")) {
+          turnStatus = "inProgress";
+          externalWriter = true;
+        } else if (turnStatus === "interrupted" && ext.terminal === "completed") {
+          turnStatus = "completed";
+        }
+      }
+
+      return { latest, turnStatus, externalWriter };
+    };
+
+    let snapshot = await readExternalTurnSnapshot();
+    if (snapshot.turnStatus === "inProgress" && snapshot.externalWriter && waitSeconds > 0) {
+      const deadline = Date.now() + waitSeconds * 1000;
+      const pollMs = Math.min(1000, Math.max(100, Math.floor(waitSeconds * 250)));
+      while (snapshot.turnStatus === "inProgress" && Date.now() < deadline) {
+        const sleepMs = Math.min(pollMs, Math.max(50, deadline - Date.now()));
+        await new Promise<void>((r) => setTimeout(r, sleepMs));
+        snapshot = await readExternalTurnSnapshot();
+      }
+      if (snapshot.turnStatus === "inProgress") {
+        timedOutWait = true;
+      }
+    }
+
+    const { latest, turnStatus, externalWriter } = snapshot;
 
     return {
       sessionId: targetId,
@@ -2148,6 +2286,8 @@ export class CodexSessionManager extends EventEmitter {
       pendingRequests,
       inboxMessages,
       lastSeq,
+      externalWriter: externalWriter || undefined,
+      timedOutWait: timedOutWait || undefined,
     };
   }
 

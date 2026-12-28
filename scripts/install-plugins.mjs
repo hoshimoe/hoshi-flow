@@ -19,6 +19,7 @@ const codexMarketplaceDir = path.join(homeDir, ".codex", "marketplaces", codexMa
 const codexPluginSrcDir = path.join(codexMarketplaceDir, "plugins", "hoshi-flow");
 
 const claudeInstallDir = path.join(sharedDataDir, "claude-desktop");
+const codexHookInstallDir = path.join(sharedDataDir, "codex");
 
 const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
 const VERSION = pkg.version || "0.4.0";
@@ -31,6 +32,8 @@ function ensureBuildArtifacts() {
     path.join(distDir, "hoshi-flow-claude-mcp.mjs"),
     path.join(distDir, "hoshi-flow-hook.mjs"),
     path.join(distDir, "hoshi-flow-sidecar.mjs"),
+    path.join(distDir, "hoshi-flow-claude-hook.mjs"),
+    path.join(distDir, "hoshi-flow-codex-hook.mjs"),
     path.join(distDir, "ui", "app.html"),
   ];
   for (const file of required) {
@@ -47,7 +50,9 @@ function writeText(filePath, content) {
 
 function copyFile(src, dest) {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
-  fs.copyFileSync(src, dest);
+  const temp = dest + "." + process.pid + ".tmp";
+  fs.copyFileSync(src, temp);
+  fs.renameSync(temp, dest);
 }
 
 function migrateLegacyStateIfNeeded() {
@@ -122,6 +127,7 @@ function installAgyPlugin() {
           HOSHI_FLOW_DATA_DIR: sharedDataDir,
           HOSHI_FLOW_APP_HTML: "${PLUGIN_ROOT}/dist/ui/app.html",
           HOSHI_FLOW_HTTP_PORT: "47835",
+          HOSHI_FLOW_BUNDLE_VERSION: VERSION,
         },
         timeoutSeconds: 600,
         tools: {
@@ -182,13 +188,14 @@ description: Orchestrate cross-agent and same-origin (AGY↔AGY, Codex↔Codex, 
 
 透過 \`hoshi-flow_flow\` MCP Server、Antigravity 生命週期 Hook 與可選 Sidecar（\`hoshi-flow/peer-bus\`），Hoshi Flow 提供兩大核心能力：**同來源／跨平台同儕通訊匯流排（Peer Bus）**與**有狀態多 Agent 工作流引擎（Workflow Engine）**。
 
-## 1. 同來源對話互傳訊息與自動喚醒（AGY ↔ AGY、Codex ↔ Codex、AGY ↔ Codex）
+## 1. 同來源對話互傳訊息與自動喚醒（AGY ↔ AGY、Codex ↔ Codex、Claude ↔ Claude、AGY ↔ Codex ↔ Claude）
 
 - \`SessionStart\` 會自動註冊目前對話為 \`agy:<conversationId>\` 並告知自身 ID。
-- 呼叫 \`send_peer_message(from_session="agy:<self>", to="agy:<target>", kind="message"|"task"|"progress"|"sync"|"blocker"|"reply", title, message)\` 即可向另一個 AGY 對話傳訊或派發任務：
-  - 若本機 Antigravity LS 連線已就緒（啟用內建 Sidecar \`hoshi-flow/peer-bus\`，或於 Antigravity shell 執行一次 \`node ~/.gemini/config/plugins/hoshi-flow/dist/hoshi-flow-hook.mjs --sync-ls-env\`），投遞至既有 \`agy:<id>\` 會透過 \`agentapi send-message\` **立即自動喚醒閒置的 AGY 對話**，投遞至 \`new:agy\` 會自動建立並啟動新 AGY 對話。
-  - 若 LS 尚未同步，訊息仍會排入佇列並由 \`SessionStart\` / \`PreInvocation\` / \`Stop\` Hook 於下一次呼叫時自動注入，亦可隨時呼叫 \`get_peer_messages(session_ref="agy:<self>", wait_seconds=...)\` 主動拉取或等待。
-- 亦支援目標為 \`codex:<id>\`、\`dev\` / \`review\` / \`test\`、\`new:codex\`、\`new:agy\`、\`workflow:<wfId>\` 與 \`broadcast\`。
+- 呼叫 \`send_peer_message(from_session="agy:<self>", to="<target>", kind="message"|"task"|"progress"|"sync"|"blocker"|"reply", title, message)\` 即可向任意同來源或跨平台會話傳訊並自動喚醒：
+  - **AGY 目標（\`agy:<id>\` / \`new:agy\`）**：若本機 Antigravity LS / Sidecar（\`hoshi-flow/peer-bus\`）就緒會透過 \`agentapi send-message\` 立即自動喚醒閒置對話（\`new:agy\` 會建立新對話），離線時由 \`SessionStart\` / \`PreInvocation\` / \`Stop\` Hook 自動注入。
+  - **Claude 目標（\`claude:desktop\` / \`claude:<uuid>\` / \`new:claude\`）**：若 Claude Desktop 正在長輪詢 \`get_peer_messages\` 會直接即時投遞；否則自動喚醒本機或 Claude Desktop 內建的 Claude Code CLI（透過 \`--session-id\` / \`--resume\` 維持完整上下文與共享紀錄），並在結束後自動將回覆送回並喚醒發送方。
+  - **Codex 目標（\`codex:<id>\` / \`dev\` / \`review\` / \`test\` / \`new:codex\`）**：透過 Codex App Server 立即派發／續接／中途引導（steer）。
+- 亦支援 \`workflow:<wfId>\` 與 \`broadcast\`，並可用 \`list_claude_sessions\` 列出本機 Claude 會話 ID。
 
 ## 2. 有狀態多 Agent 工作流（Workflow Engine）
 
@@ -219,8 +226,6 @@ description: Orchestrate cross-agent and same-origin (AGY↔AGY, Codex↔Codex, 
 - 收到 \`pendingRequests\` 中涉及高風險操作、產品取捨或權限變更的項目時，不得自行盲目核准，應依現有授權審慎裁決或請示使用者。
 `;
 
-  writeText(path.join(agyPluginDir, "plugin.json"), JSON.stringify(pluginJson, null, 2));
-  writeText(path.join(agyPluginDir, "mcp_config.json"), JSON.stringify(mcpConfig, null, 2));
   writeText(path.join(agyPluginDir, "hooks.json"), JSON.stringify(hooksConfig, null, 2));
   writeText(
     path.join(agyPluginDir, "sidecars", "peer-bus", "sidecar.json"),
@@ -246,6 +251,9 @@ description: Orchestrate cross-agent and same-origin (AGY↔AGY, Codex↔Codex, 
     path.join(agyPluginDir, "dist", "ui", "app.html"),
   );
 
+  // AGY watches this file. Publish it only after all runtime files are ready.
+  atomicWriteJsonFile(path.join(agyPluginDir, "plugin.json"), pluginJson);
+  atomicWriteJsonFile(path.join(agyPluginDir, "mcp_config.json"), mcpConfig);
   console.log(`[OK] Installed Antigravity plugin -> ${agyPluginDir}`);
 }
 
@@ -335,9 +343,10 @@ description: Communicate from Codex sessions back to Antigravity (AGY / Gemini) 
 本插件提供 \`hoshi_flow\` MCP 工具，讓你在 Codex Desktop 或 CLI 會話中直接與其他 Codex 會話、Antigravity（AGY / Gemini）對話以及多 Agent 工作流雙向協作：
 
 ## 同儕通訊與多 Agent 工作流
-- \`send_peer_message\`：向任意同來源 Codex 會話（\`codex:<id>\` / \`dev\` / \`review\` / \`test\` / \`new:codex\`）、AGY 對話（\`agy:<id>\` / \`new:agy\`）、工作流頻道（\`workflow:<wfId>\`）或 \`broadcast\` 傳送訊息、進度同步或任務派發。
+- \`send_peer_message\`：向任意同來源 Codex 會話（\`codex:<id>\` / \`dev\` / \`review\` / \`test\` / \`new:codex\`）、AGY 對話（\`agy:<id>\` / \`new:agy\`）、Claude 會話（\`claude:desktop\` / \`claude:<id>\` / \`new:claude\`）、工作流頻道（\`workflow:<wfId>\`）或 \`broadcast\` 傳送訊息、進度同步或任務並自動喚醒目標。
 - \`get_peer_messages\`：讀取或長輪詢（\`wait_seconds\`）指定會話或工作流的同儕訊息，並可透過 \`ack_up_to_seq\` 標記已讀。
-- \`create_workflow\` / \`get_workflow\` / \`dispatch_workflow_task\` / \`update_workflow_task\`：建立、派發並追蹤具階段與相依關係的多 Agent 工作流，回報任務成果時會自動通知 owner 與下游解鎖任務。
+- \`list_claude_sessions\`：列出本機 Claude Code / Claude Desktop 會話 ID（\`claude:<uuid>\`）。
+- \`create_workflow\` / \`get_workflow\` / \`dispatch_workflow_task\` / \`update_workflow_task\`：建立、派發並追蹤具階段與相依關係的多 Agent 工作流，回報任務成果時會自動喚醒通知 owner 與下游解鎖任務（支援 AGY、Codex 與 Claude）。
 
 ## 經典主控回報與跨會話操作
 - \`notify_orchestrator\`：非阻塞回報進度（\`progress\`）、審查發現（\`finding\`）、阻塞（\`blocker\`）、交接（\`handoff\`）或完成摘要（\`completed\`）。
@@ -422,6 +431,62 @@ description: Communicate from Codex sessions back to Antigravity (AGY / Gemini) 
     const msg = err?.stderr?.toString() || err?.stdout?.toString() || String(err);
     console.warn(`[WARN] codex plugin add returned: ${msg.trim()}`);
   }
+
+  installCodexLifecycleHooks();
+}
+
+function installCodexLifecycleHooks() {
+  if (process.argv.includes("--skip-codex-hooks")) {
+    console.log("[INFO] Skipped configuring Codex lifecycle hooks (--skip-codex-hooks).");
+    return;
+  }
+
+  const codexHomeDir = process.env.CODEX_HOME?.trim() || path.join(homeDir, ".codex");
+  const forceCodexHooks = process.argv.includes("--codex-hooks");
+  if (!fs.existsSync(codexHomeDir) && !forceCodexHooks) {
+    console.log("[INFO] Codex home (~/.codex) not found; skipped installing Codex lifecycle hooks.");
+    return;
+  }
+
+  fs.mkdirSync(codexHookInstallDir, { recursive: true });
+  const hookDest = path.join(codexHookInstallDir, "hoshi-flow-codex-hook.mjs");
+  copyFile(path.join(distDir, "hoshi-flow-codex-hook.mjs"), hookDest);
+
+  const hooksJsonPath = path.join(codexHomeDir, "hooks.json");
+  const hooksFile = readJsonObjectSafe(hooksJsonPath, "~/.codex/hooks.json");
+  if (hooksFile === null) return;
+
+  const existingHooks =
+    hooksFile.hooks && typeof hooksFile.hooks === "object" && !Array.isArray(hooksFile.hooks)
+      ? { ...hooksFile.hooks }
+      : {};
+  const hookCmd = `node "${hookDest.replaceAll("\\", "/")}"`;
+  const isOurHookEntry = (entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const list = Array.isArray(entry.hooks) ? entry.hooks : [];
+    return list.some(
+      (h) => typeof h?.command === "string" && h.command.includes("hoshi-flow-codex-hook.mjs"),
+    );
+  };
+
+  const nextHooks = { ...existingHooks };
+  for (const eventName of ["SessionStart", "UserPromptSubmit", "Stop"]) {
+    const currentList = Array.isArray(existingHooks[eventName]) ? existingHooks[eventName] : [];
+    const preserved = currentList.filter((entry) => !isOurHookEntry(entry));
+    preserved.push({
+      hooks: [
+        {
+          type: "command",
+          command: hookCmd,
+          timeout: 5,
+        },
+      ],
+    });
+    nextHooks[eventName] = preserved;
+  }
+
+  atomicWriteJsonFile(hooksJsonPath, { ...hooksFile, hooks: nextHooks });
+  console.log(`[OK] Installed Codex lifecycle hooks -> ${hooksJsonPath}`);
 }
 
 function resolveClaudeConfigDir() {
@@ -438,70 +503,173 @@ function resolveClaudeConfigDir() {
   return path.join(homeDir, ".config", "Claude");
 }
 
+function atomicWriteJsonFile(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  fs.renameSync(tmpPath, filePath);
+}
+
+function readJsonObjectSafe(filePath, label) {
+  if (!fs.existsSync(filePath)) return {};
+  try {
+    const raw = fs.readFileSync(filePath, "utf8").trim();
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed;
+    }
+    console.warn(`[WARN] Existing ${label} is not a JSON object; leaving untouched.`);
+    return null;
+  } catch (err) {
+    console.warn(
+      `[WARN] Existing ${label} could not be parsed; leaving untouched: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return null;
+  }
+}
+
 function installClaudeDesktopPlugin() {
   fs.mkdirSync(claudeInstallDir, { recursive: true });
   const serverDest = path.join(claudeInstallDir, "hoshi-flow-claude-mcp.mjs");
+  const hookDest = path.join(claudeInstallDir, "hoshi-flow-claude-hook.mjs");
   const uiDest = path.join(claudeInstallDir, "ui", "app.html");
   copyFile(path.join(distDir, "hoshi-flow-claude-mcp.mjs"), serverDest);
+  copyFile(path.join(distDir, "hoshi-flow-claude-hook.mjs"), hookDest);
   copyFile(path.join(distDir, "ui", "app.html"), uiDest);
   writeText(path.join(claudeInstallDir, "logo.svg"), LOGO_SVG);
 
-  console.log(`[OK] Staged Claude Desktop MCP App bundle -> ${claudeInstallDir}`);
+  console.log(`[OK] Staged Claude Desktop / Claude Code bundle -> ${claudeInstallDir}`);
 
-  if (process.argv.includes("--skip-claude")) {
+  if (!process.argv.includes("--skip-claude")) {
+    const claudeConfigDir = resolveClaudeConfigDir();
+    const forceClaude = process.argv.includes("--claude");
+    if (!fs.existsSync(claudeConfigDir) && !forceClaude) {
+      console.log(
+        `[INFO] Claude Desktop config directory not found (${claudeConfigDir}); skipped modifying claude_desktop_config.json. Pass --claude or install the .mcpb bundle from Releases.`,
+      );
+    } else {
+      fs.mkdirSync(claudeConfigDir, { recursive: true });
+      const configPath = path.join(claudeConfigDir, "claude_desktop_config.json");
+      const config = readJsonObjectSafe(configPath, "claude_desktop_config.json");
+      if (config !== null) {
+        const mcpServers =
+          config.mcpServers && typeof config.mcpServers === "object" && !Array.isArray(config.mcpServers)
+            ? { ...config.mcpServers }
+            : {};
+
+        mcpServers.hoshi_flow = {
+          command: "node",
+          args: [serverDest],
+          env: {
+            HOSHI_FLOW_DATA_DIR: sharedDataDir,
+            HOSHI_FLOW_APP_HTML: uiDest,
+            HOSHI_FLOW_PEER_ID: "claude:desktop",
+          },
+        };
+
+        atomicWriteJsonFile(configPath, { ...config, mcpServers });
+        console.log(`[OK] Registered hoshi_flow MCP server in Claude Desktop -> ${configPath}`);
+      }
+    }
+  } else {
     console.log("[INFO] Skipped updating claude_desktop_config.json (--skip-claude).");
+  }
+
+  installClaudeCodeIntegration(serverDest, hookDest, uiDest);
+}
+
+function installClaudeCodeIntegration(serverDest, hookDest, uiDest) {
+  if (process.argv.includes("--skip-claude-code")) {
+    console.log("[INFO] Skipped configuring Claude Code CLI (--skip-claude-code).");
     return;
   }
 
-  const claudeConfigDir = resolveClaudeConfigDir();
-  const forceClaude = process.argv.includes("--claude");
-  if (!fs.existsSync(claudeConfigDir) && !forceClaude) {
+  const claudeHomeDir = path.join(homeDir, ".claude");
+  const claudeJsonPath = path.join(homeDir, ".claude.json");
+  const settingsPath = path.join(claudeHomeDir, "settings.json");
+  const forceClaudeCode = process.argv.includes("--claude-code");
+
+  if (!fs.existsSync(claudeHomeDir) && !fs.existsSync(claudeJsonPath) && !forceClaudeCode) {
     console.log(
-      `[INFO] Claude Desktop config directory not found (${claudeConfigDir}); skipped modifying claude_desktop_config.json. Pass --claude or install the .mcpb bundle from Releases.`,
+      "[INFO] Claude Code config directory (~/.claude) not found; skipped configuring Claude Code MCP & hooks. Pass --claude-code to initialize it.",
     );
     return;
   }
 
-  fs.mkdirSync(claudeConfigDir, { recursive: true });
-  const configPath = path.join(claudeConfigDir, "claude_desktop_config.json");
-  let config = {};
-  if (fs.existsSync(configPath)) {
-    try {
-      const raw = fs.readFileSync(configPath, "utf8").trim();
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          config = parsed;
-        }
-      }
-    } catch (err) {
-      console.warn(
-        `[WARN] Existing claude_desktop_config.json could not be parsed; leaving it untouched: ${err instanceof Error ? err.message : String(err)}`,
-      );
-      return;
-    }
+  // 1. Register hoshi_flow MCP server in ~/.claude.json (preserving all existing keys).
+  const claudeJson = readJsonObjectSafe(claudeJsonPath, "~/.claude.json");
+  if (claudeJson !== null) {
+    const mcpServers =
+      claudeJson.mcpServers &&
+      typeof claudeJson.mcpServers === "object" &&
+      !Array.isArray(claudeJson.mcpServers)
+        ? { ...claudeJson.mcpServers }
+        : {};
+    mcpServers.hoshi_flow = {
+      type: "stdio",
+      command: "node",
+      args: [serverDest],
+      env: {
+        HOSHI_FLOW_DATA_DIR: sharedDataDir,
+        HOSHI_FLOW_APP_HTML: uiDest,
+        HOSHI_FLOW_PEER_ID: "claude:desktop",
+      },
+    };
+    atomicWriteJsonFile(claudeJsonPath, { ...claudeJson, mcpServers });
+    console.log(`[OK] Registered hoshi_flow MCP server in Claude Code -> ${claudeJsonPath}`);
   }
 
-  const mcpServers =
-    config.mcpServers && typeof config.mcpServers === "object" && !Array.isArray(config.mcpServers)
-      ? { ...config.mcpServers }
-      : {};
+  // 2. Register SessionStart / UserPromptSubmit / Stop hooks in ~/.claude/settings.json idempotently.
+  const settings = readJsonObjectSafe(settingsPath, "~/.claude/settings.json");
+  if (settings !== null) {
+    const existingHooks =
+      settings.hooks && typeof settings.hooks === "object" && !Array.isArray(settings.hooks)
+        ? { ...settings.hooks }
+        : {};
+    const hookCmd = `node "${hookDest.replaceAll("\\", "/")}"`;
+    const isOurHookEntry = (entry) => {
+      if (!entry || typeof entry !== "object") return false;
+      const list = Array.isArray(entry.hooks) ? entry.hooks : [];
+      return list.some(
+        (h) => typeof h?.command === "string" && h.command.includes("hoshi-flow-claude-hook.mjs"),
+      );
+    };
+    const nextHooks = { ...existingHooks };
+    for (const eventName of ["SessionStart", "UserPromptSubmit", "Stop"]) {
+      const currentList = Array.isArray(existingHooks[eventName]) ? existingHooks[eventName] : [];
+      const preserved = currentList.filter((entry) => !isOurHookEntry(entry));
+      preserved.push({
+        hooks: [
+          {
+            type: "command",
+            command: hookCmd,
+            timeout: 5,
+          },
+        ],
+      });
+      nextHooks[eventName] = preserved;
+    }
+    atomicWriteJsonFile(settingsPath, { ...settings, hooks: nextHooks });
+    console.log(`[OK] Installed Claude Code lifecycle hooks -> ${settingsPath}`);
+  }
 
-  mcpServers.hoshi_flow = {
-    command: "node",
-    args: [serverDest],
-    env: {
-      HOSHI_FLOW_DATA_DIR: sharedDataDir,
-      HOSHI_FLOW_APP_HTML: uiDest,
-      HOSHI_FLOW_PEER_ID: "claude:desktop",
-    },
-  };
+  // 3. Install Hoshi Flow skill for Claude Code (~/.claude/skills/hoshi-flow/SKILL.md).
+  const claudeSkill = `---
+name: hoshi-flow
+description: Orchestrate cross-agent and same-origin (Claude↔AGY, Claude↔Codex, Claude↔Claude) peer messaging, auto-wake, progress sync, and multi-stage workflows via the hoshi_flow MCP server.
+---
 
-  const nextConfig = { ...config, mcpServers };
-  const tmpPath = `${configPath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(nextConfig, null, 2)}\n`, "utf8");
-  fs.renameSync(tmpPath, configPath);
-  console.log(`[OK] Registered hoshi_flow MCP server in Claude Desktop -> ${configPath}`);
+# Hoshi Flow — Cross-Agent Peer Bus & Workflow Guide (Claude)
+
+- **Peer Messaging & Auto-Wake**: Use \`mcp__hoshi_flow__send_peer_message\` to send messages, tasks, progress syncs, blockers, or replies to Antigravity (\`agy:<id>\` / \`new:agy\`), OpenAI Codex (\`codex:<id>\` / \`dev\` / \`review\` / \`test\` / \`new:codex\`), Claude (\`claude:desktop\` / \`claude:<uuid>\` / \`new:claude\`), \`workflow:<wfId>\`, or \`broadcast\`.
+- **Reading & Acknowledging Mail**: Use \`mcp__hoshi_flow__get_peer_messages(session_ref="claude:<self>", unread_only=true, ack_up_to_seq=...)\` to read or long-poll incoming messages.
+- **Session Discovery & Context**: Use \`list_agy_conversations\`, \`list_sessions\` (Codex), \`list_claude_sessions\`, \`get_session_context\`, and \`handoff_session\` to inspect or hand off across platforms.
+- **Multi-Agent Workflows**: Use \`create_workflow\`, \`get_workflow\`, \`dispatch_workflow_task\`, and \`update_workflow_task\` to coordinate DAG tasks with automatic owner/unblock notifications across AGY, Codex, and Claude.
+`;
+  const claudeSkillPath = path.join(claudeHomeDir, "skills", "hoshi-flow", "SKILL.md");
+  writeText(claudeSkillPath, claudeSkill);
+  console.log(`[OK] Installed Claude Code skill -> ${claudeSkillPath}`);
 }
 
 ensureBuildArtifacts();

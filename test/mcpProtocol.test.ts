@@ -75,6 +75,7 @@ describe("MCP Protocol & Reverse Streamable HTTP / Stdio", () => {
       expect(byName.has("archive_session")).toBe(true);
       expect(byName.has("unarchive_session")).toBe(true);
       expect(byName.has("list_agy_conversations")).toBe(true);
+      expect(byName.has("list_claude_sessions")).toBe(true);
       expect(byName.has("get_session_context")).toBe(true);
       expect(byName.has("handoff_session")).toBe(true);
       expect(byName.has("configure_model_defaults")).toBe(true);
@@ -87,7 +88,7 @@ describe("MCP Protocol & Reverse Streamable HTTP / Stdio", () => {
       expect(byName.has("dispatch_workflow_task")).toBe(true);
       expect(byName.has("app_get_dashboard_state")).toBe(true);
       expect(byName.has("app_set_ui_preferences")).toBe(true);
-      expect(byName.size).toBe(23);
+      expect(byName.size).toBe(24);
 
       // Verify MCP App _meta fields are serialized intact on tools/list
       const listSessionsMeta = byName.get("list_sessions")?._meta as Record<string, unknown>;

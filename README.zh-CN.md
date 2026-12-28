@@ -133,12 +133,17 @@ npm run install:plugins
 
 *（如果安装了 `hoshi-build`，也可直接运行 `hoshi setup && hoshi test && hoshi run install-plugins`。）*
 
+### Codex 账号切换与插件更新
+
+AGY 桥接服务空闲时每 5 秒检查一次 `CODEX_HOME/auth.json` 的文件信息，派发任务前也会检查。文件变化时自动重建 Codex 子进程，不读取令牌。如有任务正在运行，请在结束后重试。仅使用系统钥匙串时需要手动重启。在 AGY 运行时执行 `npm run restart:agy` 可单独重启该 MCP 服务并校验新进程及版本，运行中的任务可能中断。
+
+执行 `npm run restart:agy -- --auto-update` 可开启自动更新。AGY 桥接服务启动后及每 6 小时检查 GitHub 最新稳定版，校验 GitHub 提供的 SHA-256 后更新本机已有的 AGY、Codex 和 Claude 运行文件。AGY 会重新加载桥接服务，其他进程下次启动时生效。删除 `~/.hoshi-flow/auto-update.enabled` 即可关闭。
+
 ---
 
 ## 开箱即用的核心能力
 
-- **三平台自由互通**：`AGY ↔ Codex ↔ Claude Desktop`，以及同来源的 `AGY ↔ AGY`、`Codex ↔ Codex`，全程自然语言驱动。
-- **空闲 AGY 自动唤醒与新建对话**：由 Codex、Claude 或另一个 AGY 给已有 `agy:<id>` 发消息时会自动唤醒对方立即开工；要求「开新 AGY 对话」时也会自动创建并启动。
+- **三平台自由互通与全自动唤醒**：`AGY ↔ Codex ↔ Claude Desktop / Code`，以及同来源的 `AGY ↔ AGY`、`Codex ↔ Codex`、`Claude ↔ Claude`，全程自然语言驱动；**三平台均支持自动唤醒空闲会话与新建会话**（AGY 通过内置 Sidecar／`agentapi`、Claude 通过活跃等待者或本地／Claude Desktop 内置 Claude Code CLI 与生命周期 Hook、Codex 通过 App Server 在线与离线直连）。
 - **独立角色分工（开发／审查／测试）**：实现（`workspace-write`）与审查（`read-only`，默认 `gpt-6.2-astra / xhigh`）隔离上下文，避免盲点与误改。
 - **多阶段工作流自动接力**：内置 `feature_dev`、`bugfix`、`parallel_review` 等流程，上一阶段完成自动汇总改动文件与摘要并通知下一阶段。
 - **本地四语言交互控制台**：内嵌于 Antigravity 与 Claude Desktop，支持简体中文／繁體中文／English／日本語，零外部网络请求。
@@ -157,8 +162,8 @@ npm run install:plugins
 | `agy:<UUID 或前缀>` | 已有 AGY 对话 | 通过内置 `peer-bus` Sidecar／`agentapi` 立即自动唤醒空闲对话；未启用 Sidecar 时由生命周期 Hook 自动注入。 |
 | `codex:<UUID 或前缀>` | 已有 Codex 会话 | 实时启动新回合；若正在执行则自动 `turn/steer` 中途引导。 |
 | `dev` / `review` / `test` | Codex 角色频道 | 路由至已绑定角色会话，或按默认模型／沙箱新建会话。 |
-| `claude:desktop` / `claude:<id>` | Claude Desktop | 写入共享队列，可由 Claude 读取或在内嵌控制台实时查看。 |
-| `new:agy` / `new:codex` | 新建会话 | 自动创建并启动新的 AGY 对话或 Codex 会话。 |
+| `claude:desktop` / `claude:<id>` | Claude Desktop / Code | 若 Claude 正在长轮询则立即送达，否则自动唤醒本地／Claude Desktop 内置 Claude Code CLI（`--session-id` / `--resume`）执行并自动回传回复给发送方；另附 Claude Code 生命周期 Hook 兜底。 |
+| `new:agy` / `new:codex` / `new:claude` | 新建会话 | 自动创建并启动新的 AGY 对话、Codex 会话或 Claude 会话。 |
 | `workflow:<wfId>` / `broadcast` | 工作流／全体广播 | 同步给工作流参与者或全体活跃会话。 |
 
 **Codex 角色默认值**（Effort 优先级：本次指定 → 模型默认 → 角色默认 → 内置预设；支持 `6astra`、`6.2astra`、`6.2sol` 简写）：
@@ -172,7 +177,7 @@ npm run install:plugins
 **MCP 工具清单**：
 - 同侪通信：`send_peer_message`、`get_peer_messages`
 - 工作流：`create_workflow`、`get_workflow`、`dispatch_workflow_task`、`update_workflow_task`
-- 会话与交接：`list_sessions`、`send_message`、`get_reply`、`interrupt_session`、`bind_role_session`、`list_agy_conversations`、`get_session_context`、`handoff_session`、`archive_session`、`unarchive_session`、`configure_model_defaults`、`respond_codex_request`
+- 会话与交接：`list_sessions`、`send_message`、`get_reply`、`interrupt_session`、`bind_role_session`、`list_agy_conversations`、`list_claude_sessions`、`get_session_context`、`handoff_session`、`archive_session`、`unarchive_session`、`configure_model_defaults`、`respond_codex_request`
 - 控制台：`open_bridge_panel`
 
 </details>
@@ -187,7 +192,7 @@ npm run install:plugins
   - 自包含 UI（`default-src 'none'`），零外部网络请求。
 - **CI 与自动发版**：
   - [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) 在 `ubuntu-latest` 与 `windows-latest`（Node 22）自动执行 `typecheck`、`build`、`test` 与打包校验。
-  - [`.github/workflows/release.yml`](./.github/workflows/release.yml) 推送版本标签（如 `git tag v0.4.2 && git push origin v0.4.2`）即自动构建全部 6 份产物（含 `hoshi-flow-sidecar.mjs`）并发布 `.zip`、`.mcpb` 与 `SHA256SUMS.txt`。
+  - [`.github/workflows/release.yml`](./.github/workflows/release.yml) 推送版本标签（如 `git tag v0.5.1 && git push origin v0.5.1`）即自动构建全部 7 份产物（含 `hoshi-flow-sidecar.mjs` 与 `hoshi-flow-claude-hook.mjs`）并发布 `.zip`、`.mcpb` 与 `SHA256SUMS.txt`。
 
 </details>
 

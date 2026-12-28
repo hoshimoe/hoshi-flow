@@ -1,7 +1,14 @@
+import { version as flowVersion } from "../../package.json";
 import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import {
+  ClaudeSessionManager,
+  tryDeliverOfflineClaudePeerMessage,
+  type ClaudeAutoReplyPayload,
+} from "../claude/claudeSessionManager.js";
+import { OfflineCodexWakeHelper } from "../codex/offlineCodexWake.js";
 import {
   listAgyConversations,
   readAgyConversationTranscript,
@@ -9,11 +16,18 @@ import {
   triggerAgyConversation,
   tryDeliverOfflineAgyPeerMessage,
 } from "../shared/agyConversations.js";
+import {
+  listClaudeSessions,
+  readClaudeSessionTranscript,
+  resolveClaudeSessionId,
+} from "../shared/claudeSessions.js";
 import { StateStore, resolveSharedDataDir } from "../shared/stateStore.js";
 import type {
   BridgeMessageKind,
   PeerMessageKind,
   PendingRequest,
+  ReasoningEffort,
+  SandboxMode,
   SessionPlatform,
   SessionRole,
   WorkflowRun,
@@ -111,9 +125,137 @@ export function createCodexReverseStdioServer(
   env: NodeJS.ProcessEnv = process.env,
 ): McpServer {
   const store = new StateStore(dataDir ?? resolveSharedDataDir(env));
+  const offlineCodex = new OfflineCodexWakeHelper(store, env);
+  let claudeManager!: ClaudeSessionManager;
+
+  const deliverOfflineUnified = async (input: {
+    from: string;
+    fromLabel?: string;
+    to: string;
+    title: string;
+    message: string;
+    kind: PeerMessageKind;
+    priority: "normal" | "high";
+    workflowId?: string;
+    taskId?: string;
+    files?: string[];
+    artifacts?: string[];
+    replyToId?: string;
+    requiresReply?: boolean;
+    deliverLive?: boolean;
+    cwd?: string;
+    model?: string;
+    effort?: ReasoningEffort;
+    sandbox?: SandboxMode;
+    waitSeconds?: number;
+  }): Promise<Record<string, unknown>> => {
+    const trimmedTo = input.to.trim();
+    const offlineAgy = await tryDeliverOfflineAgyPeerMessage(
+      store,
+      {
+        from: input.from,
+        fromLabel: input.fromLabel,
+        to: trimmedTo,
+        kind: input.kind,
+        priority: input.priority,
+        title: input.title,
+        message: input.message,
+        workflowId: input.workflowId,
+        taskId: input.taskId,
+        files: input.files,
+        artifacts: input.artifacts,
+        replyToId: input.replyToId,
+        requiresReply: input.requiresReply,
+        deliverLive: input.deliverLive,
+        cwd: input.cwd,
+        model: input.model,
+        fallbackMode: "offline_queued",
+      },
+      env,
+    );
+    if (offlineAgy) {
+      return offlineAgy as unknown as Record<string, unknown>;
+    }
+
+    const isClaudeTarget =
+      /^claude(:|$)/i.test(trimmedTo) ||
+      /^new:claude$/i.test(trimmedTo) ||
+      Boolean(resolveClaudeSessionId(trimmedTo, env));
+    if (isClaudeTarget) {
+      const resolvedId = /^new:claude$/i.test(trimmedTo)
+        ? undefined
+        : resolveClaudeSessionId(trimmedTo, env);
+      const claudeTo = resolvedId ? `claude:${resolvedId}` : trimmedTo;
+      const offlineClaude = await tryDeliverOfflineClaudePeerMessage(
+        store,
+        {
+          ...input,
+          to: claudeTo,
+          fallbackMode: "offline_queued",
+        },
+        { env, manager: claudeManager },
+      );
+      return offlineClaude as unknown as Record<string, unknown>;
+    }
+
+    const offlineCodexRes = await offlineCodex.tryDeliver({
+      ...input,
+      to: trimmedTo,
+      fallbackMode: "offline_queued",
+    });
+    if (offlineCodexRes) {
+      return offlineCodexRes as unknown as Record<string, unknown>;
+    }
+
+    const msg = store.appendPeerMessage({
+      from: input.from,
+      fromLabel: input.fromLabel,
+      to: trimmedTo,
+      kind: input.kind,
+      priority: input.priority,
+      title: input.title,
+      message: input.message,
+      workflowId: input.workflowId,
+      taskId: input.taskId,
+      files: input.files,
+      artifacts: input.artifacts,
+      replyToId: input.replyToId,
+      requiresReply: input.requiresReply,
+      noAutoWake: input.deliverLive === false,
+      deliveryStatus: "queued",
+    });
+    return {
+      ok: true,
+      mode: "offline_queued",
+      message: msg,
+      delivery: "queued",
+      targetPeer: msg.to,
+    };
+  };
+
+  claudeManager = new ClaudeSessionManager(store, {
+    env,
+    onAutoReply: async (payload: ClaudeAutoReplyPayload) => {
+      await deliverOfflineUnified({
+        from: payload.fromSession,
+        fromLabel: payload.fromLabel,
+        to: payload.to,
+        title: payload.title,
+        message: payload.message,
+        kind: payload.kind,
+        priority: payload.priority,
+        workflowId: payload.workflowId,
+        taskId: payload.taskId,
+        replyToId: payload.replyToId,
+        requiresReply: false,
+        deliverLive: true,
+      });
+    },
+  });
+
   const server = new McpServer({
     name: "hoshi-flow-reverse",
-    version: "0.4.2",
+    version: flowVersion,
   });
 
   server.registerTool(
@@ -383,6 +525,38 @@ export function createCodexReverseStdioServer(
   );
 
   server.registerTool(
+    "list_claude_sessions",
+    {
+      title: "列出 Claude 會話清單與 ID",
+      description: "列出本機 Claude Code / Claude Desktop 共享會話（claude:<uuid>）與已註冊 Claude 同儕。",
+      inputSchema: {
+        limit: z.number().int().min(1).max(100).optional(),
+        search_term: z.string().optional(),
+      },
+    },
+    async (args) => {
+      const live = await forwardToLiveBridge(store, "list_claude_sessions", args, 8_000);
+      if (live.forwarded) {
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ...live.result, mode: "live_http" }, null, 2) }],
+          structuredContent: { ...live.result, mode: "live_http" },
+        };
+      }
+      const sessions = listClaudeSessions({
+        limit: args.limit ?? 20,
+        searchTerm: args.search_term,
+        env,
+        store,
+      });
+      const result = { mode: "local_disk", sessions };
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        structuredContent: result as Record<string, unknown>,
+      };
+    },
+  );
+
+  server.registerTool(
     "get_session_context",
     {
       title: "讀取指定會話上下文",
@@ -406,7 +580,7 @@ export function createCodexReverseStdioServer(
         };
       }
 
-      // Offline fallback: read AGY conversation directly from ~/.gemini/antigravity/brain/<id>.
+      // Offline fallback: read AGY or Claude session transcript directly from disk.
       const agyId = resolveAgyConversationId(args.session_ref, env);
       if (agyId) {
         const packet = await readAgyConversationTranscript(agyId, args.turn_limit ?? 6, env, store);
@@ -415,13 +589,34 @@ export function createCodexReverseStdioServer(
           structuredContent: { ...packet, mode: "local_disk" } as unknown as Record<string, unknown>,
         };
       }
+      const claudeCandidateId =
+        resolveClaudeSessionId(args.session_ref, env) ??
+        store.getClaudeAliasBinding(
+          args.session_ref.trim().toLowerCase() === "claude"
+            ? "claude:desktop"
+            : args.session_ref.trim(),
+        )?.sessionId;
+      if (claudeCandidateId) {
+        const packet = readClaudeSessionTranscript(
+          claudeCandidateId,
+          args.turn_limit ?? 6,
+          env,
+          store,
+        );
+        if (packet) {
+          return {
+            content: [{ type: "text", text: packet.handoffSummaryText }],
+            structuredContent: { ...packet, mode: "local_disk" } as unknown as Record<string, unknown>,
+          };
+        }
+      }
 
       return {
         isError: true,
         content: [
           {
             type: "text",
-            text: `AGY Bridge 目前離線（${live.reason}），且本機 AGY 對話找不到 "${args.session_ref}"。請開啟 Antigravity 後重試 Codex 會話查詢。`,
+            text: `AGY Bridge 目前離線（${live.reason}），且本機 AGY 或 Claude 會話找不到 "${args.session_ref}"。請開啟 Antigravity 後重試 Codex 會話查詢。`,
           },
         ],
       };
@@ -521,9 +716,9 @@ export function createCodexReverseStdioServer(
   server.registerTool(
     "send_peer_message",
     {
-      title: "同來源／跨平台傳訊與派發任務",
+      title: "同來源／跨平台傳訊與自動喚醒派發",
       description:
-        "向任意 Codex 會話（codex:<id> / dev / review / test）、AGY 對話（agy:<id>）、工作流（workflow:<wfId>）或全體廣播（broadcast）傳送訊息、進度同步或任務；離線時自動寫入共用同儕佇列。",
+        "向任意 Codex 會話（codex:<id> / dev / review / test / new:codex）、AGY 對話（agy:<id> / new:agy）、Claude 會話（claude:desktop / claude:<id> / new:claude）、工作流（workflow:<wfId>）或全體廣播（broadcast）傳送訊息、進度同步或任務並自動喚醒；若主橋接離線仍會直接喚醒 AGY、Claude 或本機 Codex。",
       inputSchema: {
         to: z.string().min(1),
         title: z.string().min(1),
@@ -559,43 +754,13 @@ export function createCodexReverseStdioServer(
           structuredContent: { ...live.result, mode: "live_http" },
         };
       }
-      const offlineAgy = await tryDeliverOfflineAgyPeerMessage(
-        store,
-        {
-          from: args.from_session?.trim() || "codex:unknown",
-          fromLabel: args.from_label,
-          to: args.to.trim(),
-          kind: (args.kind as PeerMessageKind | undefined) ?? "message",
-          priority:
-            args.priority ?? (args.kind === "blocker" || args.kind === "task" ? "high" : "normal"),
-          title: args.title,
-          message: args.message,
-          workflowId: args.workflow_id,
-          taskId: args.task_id,
-          files: args.files,
-          artifacts: args.artifacts,
-          replyToId: args.reply_to_id,
-          requiresReply: args.requires_reply,
-          deliverLive: args.deliver_live,
-          cwd: args.cwd,
-          model: args.model,
-          fallbackMode: "offline_queued",
-        },
-        env,
-      );
-      if (offlineAgy) {
-        return {
-          content: [{ type: "text", text: JSON.stringify(offlineAgy, null, 2) }],
-          structuredContent: offlineAgy as unknown as Record<string, unknown>,
-        };
-      }
-
-      const msg = store.appendPeerMessage({
+      const offlineRes = await deliverOfflineUnified({
         from: args.from_session?.trim() || "codex:unknown",
         fromLabel: args.from_label,
         to: args.to.trim(),
         kind: (args.kind as PeerMessageKind | undefined) ?? "message",
-        priority: args.priority ?? (args.kind === "blocker" || args.kind === "task" ? "high" : "normal"),
+        priority:
+          args.priority ?? (args.kind === "blocker" || args.kind === "task" ? "high" : "normal"),
         title: args.title,
         message: args.message,
         workflowId: args.workflow_id,
@@ -604,19 +769,16 @@ export function createCodexReverseStdioServer(
         artifacts: args.artifacts,
         replyToId: args.reply_to_id,
         requiresReply: args.requires_reply,
-        noAutoWake: args.deliver_live === false,
-        deliveryStatus: "queued",
+        deliverLive: args.deliver_live,
+        cwd: args.cwd,
+        model: args.model,
+        effort: args.effort as ReasoningEffort | undefined,
+        sandbox: args.sandbox as SandboxMode | undefined,
+        waitSeconds: args.wait_seconds,
       });
-      const fallback = {
-        ok: true,
-        mode: "offline_queued",
-        message: msg,
-        delivery: "queued",
-        targetPeer: msg.to,
-      };
       return {
-        content: [{ type: "text", text: JSON.stringify(fallback, null, 2) }],
-        structuredContent: fallback,
+        content: [{ type: "text", text: JSON.stringify(offlineRes, null, 2) }],
+        structuredContent: offlineRes,
       };
     },
   );
@@ -893,6 +1055,13 @@ export function createCodexReverseStdioServer(
     },
   );
 
+  const origClose = server.close.bind(server);
+  server.close = async () => {
+    claudeManager.close();
+    await offlineCodex.close();
+    return origClose();
+  };
+
   return server;
 }
 
@@ -900,4 +1069,10 @@ export async function runCodexReverseStdioServer(): Promise<void> {
   const server = createCodexReverseStdioServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  const shutdown = async () => {
+    await server.close().catch(() => undefined);
+    process.exit(0);
+  };
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
 }

@@ -1,4 +1,6 @@
+import { version as flowVersion } from "../../package.json";
 import fs from "node:fs";
+import { startUpdateChecks } from "./runtimeUpdate.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -126,11 +128,15 @@ function formatSessionsSummaryText(data: Awaited<ReturnType<BridgeCore["listSess
     const roleTag = s.role ? `[${s.roleLabel ?? s.role}${s.isRoleBound ? "★" : ""}] ` : "";
     const statusTag = s.archived
       ? "已封存"
-      : s.turnStatus === "inProgress"
-        ? "執行中"
-        : s.loaded
-          ? s.status
-          : "已釋放鎖定";
+      : s.externalWriter && s.turnStatus === "inProgress"
+        ? "外部客戶端執行中"
+        : s.turnStatus === "inProgress"
+          ? "執行中"
+          : s.externalWriter
+            ? "外部客戶端持鎖"
+            : s.loaded
+              ? s.status
+              : "已釋放鎖定";
     const name = s.name || s.preview.slice(0, 48) || "(未命名)";
     const effortTag = s.effort ? `/${s.effort}` : "";
     lines.push(
@@ -141,9 +147,16 @@ function formatSessionsSummaryText(data: Awaited<ReturnType<BridgeCore["listSess
 }
 
 function formatReplyText(res: Awaited<ReturnType<BridgeCore["getReply"]>>): string {
+  const statusNote = res.externalWriter && res.turnStatus === "inProgress"
+    ? res.timedOutWait
+      ? "（外部 Codex 客戶端執行中，等待逾時）"
+      : "（外部 Codex 客戶端執行中）"
+    : res.timedOutWait
+      ? "（等待逾時，仍在執行）"
+      : "";
   const lines: string[] = [
     `會話：${res.sessionId}${res.role ? ` (${getRoleLabel(res.role)})` : ""}`,
-    `回合：${res.turnId ?? "-"} · 狀態：${res.turnStatus}${res.timedOutWait ? "（等待逾時，仍在執行）" : ""}`,
+    `回合：${res.turnId ?? "-"} · 狀態：${res.turnStatus}${statusNote}`,
   ];
   if (res.error) {
     lines.push(`錯誤：${res.error}`);
@@ -180,12 +193,12 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
   const server = new McpServer(
     {
       name: "hoshi-flow",
-      version: "0.4.2",
+      version: flowVersion,
     },
     {
       instructions: [
-        "Hoshi Flow 連接 Antigravity (AGY / Gemini)、OpenAI Codex App Server 與 Claude Desktop，支援跨 Agent 與同來源對話（AGY↔AGY、Codex↔Codex、Claude↔Claude、AGY↔Codex↔Claude）即時通訊、進度同步與多階段工作流編排。",
-        "核心流程：用 send_peer_message / get_peer_messages 在任意 AGY 對話（agy:<id>）、Codex 會話（codex:<id>/dev/review/test）、Claude Desktop（claude:desktop / claude:<id>）或 workflow:<id> 之間傳訊與同步進度（AGY 端透過內建 Sidecar 立即自動喚醒閒置對話，並以生命週期 Hook 作為備援）；用 create_workflow / get_workflow / dispatch_workflow_task / update_workflow_task 編排具相依性的多 Agent 工作流。",
+        "Hoshi Flow 連接 Antigravity (AGY / Gemini)、OpenAI Codex App Server 與 Claude Desktop / Claude Code，支援跨 Agent 與同來源對話（AGY↔AGY、Codex↔Codex、Claude↔Claude、AGY↔Codex↔Claude）即時通訊、自動喚醒、進度同步與多階段工作流編排。",
+        "核心流程：用 send_peer_message / get_peer_messages 在任意 AGY 對話（agy:<id> / new:agy）、Codex 會話（codex:<id> / dev / review / test / new:codex）、Claude 會話（claude:desktop / claude:<id> / new:claude）或 workflow:<id> 之間傳訊與自動喚醒（AGY 透過 Sidecar/agentapi、Codex 透過 App Server、Claude 透過活躍等待者或內建/本機 Claude Code CLI 並自動回傳回覆）；用 create_workflow / get_workflow / dispatch_workflow_task / update_workflow_task 編排具相依性的多 Agent 工作流。",
       ].join("\n"),
     },
   );
@@ -390,8 +403,8 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
         role: args.role ?? "all",
       });
       const text = [
-        `Hoshi Flow 面板已就緒（連線=${snapshot.bridgeStatus.connected ? "已連線" : "待命"}，反向 HTTP MCP=${snapshot.bridgeStatus.reverseHttpUrl ?? "未啟動"}）。`,
-        `Codex 會話：${snapshot.sessions.length} · AGY 對話：${snapshot.agyConversations.length} · 工作流：${snapshot.workflows.length} · 同儕訊息：${snapshot.peerMessages.length} · 待處理請求：${snapshot.pendingRequests.length}`,
+        `Hoshi Flow 面板已就緒（連線=${snapshot.bridgeStatus.connected ? "已連線" : "待命"}，反向 HTTP MCP=${snapshot.bridgeStatus.reverseHttpUrl ?? "未啟動"}，Claude 自動喚醒=${snapshot.bridgeStatus.claudeWakeAvailable ? `就緒(${snapshot.bridgeStatus.claudeVersion ?? "-"})` : "未偵測"}）。`,
+        `Codex 會話：${snapshot.sessions.length} · AGY 對話：${snapshot.agyConversations.length} · Claude 會話：${snapshot.claudeSessions?.length ?? 0} · 工作流：${snapshot.workflows.length} · 同儕訊息：${snapshot.peerMessages.length} · 待處理請求：${snapshot.pendingRequests.length}`,
         `角色內建預設：開發=${ROLE_PRESETS.dev.model}/${ROLE_PRESETS.dev.defaultEffort} / 審查=${ROLE_PRESETS.review.model}/${ROLE_PRESETS.review.defaultEffort} / 測試=${ROLE_PRESETS.test.model}/${ROLE_PRESETS.test.defaultEffort}`,
       ].join("\n");
       return {
@@ -486,13 +499,46 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
     },
   );
 
+  // 7b. list_claude_sessions
+  server.registerTool(
+    "list_claude_sessions",
+    {
+      title: "列出 Claude 會話清單與 ID",
+      description:
+        "列出本機 Claude Code / Claude Desktop 共享會話（claude:<uuid>）與已註冊的 Claude 同儕，便於指定續接、讀取上下文或自動喚醒。",
+      inputSchema: {
+        limit: z.number().int().min(1).max(100).optional().describe("回傳筆數上限（預設 20）"),
+        search_term: z.string().optional().describe("依標題、ID 或工作目錄篩選"),
+      },
+    },
+    async (args) => {
+      const sessions = core.listClaudeSessions({
+        limit: args.limit ?? 20,
+        searchTerm: args.search_term,
+      });
+      const text =
+        sessions.length === 0
+          ? "找不到符合條件的 Claude 會話。"
+          : sessions
+              .map(
+                (s) =>
+                  `- ${s.title} | id=claude:${s.sessionId} (${s.shortId}) | 訊息數=${s.messageCount}${s.cwd ? ` | cwd=${s.cwd}` : ""}`,
+              )
+              .join("\n");
+      return {
+        content: [{ type: "text", text }],
+        structuredContent: { sessions } as Record<string, unknown>,
+      };
+    },
+  );
+
   // 8. get_session_context
   server.registerTool(
     "get_session_context",
     {
-      title: "讀取任意會話上下文（Codex 或 AGY）",
+      title: "讀取任意會話上下文（Codex、AGY 或 Claude）",
       description:
-        "依完整 UUID、至少 6 碼前綴、codex:<id>、agy:<id> 或角色（dev/review/test）讀取來源會話的近期回合、修改檔案與交接摘要。",
+        "依完整 UUID、至少 6 碼前綴、codex:<id>、agy:<id>、claude:<id>、claude:desktop 或角色（dev/review/test）讀取來源會話的近期回合、修改檔案與交接摘要。",
       inputSchema: {
         session_ref: z.string().min(1).describe("會話 ID、前綴或角色"),
         turn_limit: z.number().int().min(1).max(20).optional().describe("擷取最近回合數（預設 6）"),
@@ -698,7 +744,7 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
         ackUpToSeq: args.ack_up_to_seq,
       });
       const summary = [
-        `Bridge 狀態：Codex=${result.runtime.connected ? "已連線" : "待命"} (${result.runtime.codexVersion ?? "-"}) · 反向 HTTP MCP=${result.runtime.reverseHttpUrl ?? "-"} · AGY LS=${result.runtime.agyLsConnected ? `已就緒(${result.runtime.agyLsSource ?? "env"})` : "未同步"}`,
+        `Bridge 狀態：Codex=${result.runtime.connected ? "已連線" : "待命"} (${result.runtime.codexVersion ?? "-"}) · 反向 HTTP MCP=${result.runtime.reverseHttpUrl ?? "-"} · AGY LS=${result.runtime.agyLsConnected ? `已就緒(${result.runtime.agyLsSource ?? "env"})` : "未同步"} · Claude Wake=${result.runtime.claudeWakeAvailable ? `已就緒(${result.runtime.claudeVersion ?? "-"})` : "未偵測"}`,
         `待處理請求：${result.pendingRequests.length} · 本次取得訊息：${result.messages.length} 則（lastSeq=${result.lastSeq}）`,
         ...result.messages.slice(-10).map(
           (m) => `- #${m.seq} [${m.direction}/${m.kind}] ${m.title}: ${m.message.slice(0, 160)}`,
@@ -711,19 +757,19 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
     },
   );
 
-  // 15. send_peer_message (AGY <-> AGY, Codex <-> Codex, AGY <-> Codex, workflow, broadcast)
+  // 15. send_peer_message (AGY <-> AGY, Codex <-> Codex, Claude <-> Claude, AGY <-> Codex <-> Claude, workflow, broadcast)
   server.registerTool(
     "send_peer_message",
     {
-      title: "跨對話／同來源傳訊與派發任務",
+      title: "跨對話／同來源傳訊與自動喚醒派發",
       description:
-        "向任意同來源或跨平台會話傳送訊息、進度同步、阻塞回報、回覆或任務派發：支援 AGY↔AGY（agy:<id> / new:agy）、Codex↔Codex（codex:<id> / dev / review / test / new:codex）、Claude Desktop（claude:desktop / claude:<id>）、工作流頻道（workflow:<wfId>）與全體廣播（broadcast）。對既有 AGY 對話投遞時，若本機 Antigravity LS / Sidecar 就緒會立即喚醒目標對話，否則排入佇列由生命週期 Hook 自動注入。",
+        "向任意同來源或跨平台會話傳送訊息、進度同步、阻塞回報、回覆或任務派發：支援 AGY↔AGY（agy:<id> / new:agy）、Codex↔Codex（codex:<id> / dev / review / test / new:codex）、Claude（claude:desktop / claude:<id> / new:claude）、工作流頻道（workflow:<wfId>）與全體廣播（broadcast）。預設會自動即時喚醒目標 AGY、Codex 或 Claude 會話（Claude 支援活躍長輪詢直接投遞或自動喚醒本機／Claude Desktop 內建 Claude Code CLI 並回傳結果）。",
       inputSchema: {
         to: z
           .string()
           .min(1)
           .describe(
-            "目標位址：agy:<id>、codex:<id>、claude:desktop、claude:<id>、至少 6 碼唯一前綴、dev/review/test、workflow:<wfId>、broadcast、new:agy 或 new:codex",
+            "目標位址：agy:<id>、codex:<id>、claude:desktop、claude:<id>、至少 6 碼唯一前綴、dev/review/test、workflow:<wfId>、broadcast、new:agy、new:codex 或 new:claude",
           ),
         title: z.string().min(1).describe("簡短主旨"),
         message: z.string().min(1).describe("訊息、進度同步內容或具體任務說明"),
@@ -734,7 +780,7 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
         from_session: z
           .string()
           .optional()
-          .describe("發送方會話 ID（例如 agy:<id> 或 codex:<id>，方便對方直接回覆）"),
+          .describe("發送方會話 ID（例如 agy:<id>、codex:<id> 或 claude:<id>，方便對方直接回覆）"),
         from_label: z.string().optional().describe("選填發送方顯示名稱"),
         workflow_id: z.string().optional().describe("關聯的工作流 ID（例如 wf_xxxxxxxx）"),
         task_id: z.string().optional().describe("關聯的工作流任務 ID"),
@@ -745,12 +791,12 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
         deliver_live: z
           .boolean()
           .optional()
-          .describe("是否立即喚醒／派發目標會話（預設 true，適用於 Codex 與既有 AGY 對話）；false 僅入佇列"),
-        cwd: z.string().optional().describe("目標為 Codex 或 new:agy 時的工作目錄覆寫"),
-        model: z.string().optional().describe("目標為 Codex/new:agy 時的模型覆寫（支援 6astra 等簡寫）"),
-        effort: EFFORT_ENUM.optional().describe("目標為 Codex 時的推理強度覆寫"),
-        sandbox: SANDBOX_ENUM.optional().describe("目標為 Codex 時的沙盒覆寫"),
-        wait_seconds: z.number().min(0).max(300).optional().describe("目標為 Codex 時選擇性等待回覆秒數"),
+          .describe("是否立即喚醒／派發目標 AGY、Codex 或 Claude 會話（預設 true）；false 僅入佇列"),
+        cwd: z.string().optional().describe("目標為 Codex、Claude 或 new:agy 時的工作目錄覆寫"),
+        model: z.string().optional().describe("目標為 Codex/Claude/new:agy 時的模型覆寫（如 6astra、opus、sonnet）"),
+        effort: EFFORT_ENUM.optional().describe("目標為 Codex/Claude 時的推理強度覆寫"),
+        sandbox: SANDBOX_ENUM.optional().describe("目標為 Codex/Claude 時的沙盒覆寫（read-only / workspace-write / danger-full-access）"),
+        wait_seconds: z.number().min(0).max(300).optional().describe("目標為 Codex 或 Claude 時選擇性等待回覆秒數"),
       },
     },
     async (args) => {
@@ -778,6 +824,7 @@ export function createAgyMcpServer(options: AgyMcpServerOptions): McpServer {
       const lines = [
         `已發送同儕訊息 #${result.message.seq} [${result.message.kind}/${result.message.priority}]：${result.message.from} → ${result.targetPeer}`,
         `投遞狀態：${result.delivery}${result.deliveryHint ? `\n提示：${result.deliveryHint}` : ""}`,
+        ...(result.claudeWake?.replyText ? ["", `Claude 回覆：\n${result.claudeWake.replyText}`] : []),
       ];
       return {
         content: [{ type: "text", text: lines.join("\n") }],
@@ -1208,6 +1255,7 @@ export async function runAgyBridgeServer(): Promise<void> {
   let reverseHttp: CodexReverseHttpServer | null = null;
   const core = new BridgeCore(manager, {
     getReverseHttpUrl: () => reverseHttp?.url ?? null,
+    defaultCwd,
   });
 
   const configuredPort = Number.parseInt(
@@ -1232,6 +1280,8 @@ export async function runAgyBridgeServer(): Promise<void> {
   }
 
   const selfRuntimeInfo: RuntimeEndpointInfo = {
+    pluginVersion: flowVersion,
+    restartId: process.env.HOSHI_FLOW_RESTART_ID,
     url: httpInfo.url,
     port: httpInfo.port,
     token: httpInfo.token,
@@ -1246,10 +1296,17 @@ export async function runAgyBridgeServer(): Promise<void> {
 
   // Periodically self-heal runtime.json if another instance exited or the file disappeared.
   const runtimeReconcileTimer = setInterval(() => {
+    void manager.syncLogin().catch((err) => {
+      client.lastError = err instanceof Error ? err.message : "Codex login synchronization failed";
+    });
     void reconcileBridgeRuntimeInfo(store, selfRuntimeInfo, { isPrimaryPort }).catch(() => undefined);
   }, 5_000);
   runtimeReconcileTimer.unref();
 
+  const stopUpdates = startUpdateChecks(dataDir, () =>
+    store.readRuntimeInfo()?.pid === process.pid && !manager.hasActiveWork() &&
+    !client.isDispatching && !core.claudeManager.isBusy,
+  );
   const mcpServer = createAgyMcpServer({ core });
   const transport = new StdioServerTransport();
   await mcpServer.connect(transport);
@@ -1259,7 +1316,9 @@ export async function runAgyBridgeServer(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     clearInterval(runtimeReconcileTimer);
+    stopUpdates();
     store.clearRuntimeInfoIfOwned(process.pid);
+    core.close();
     await Promise.allSettled([
       reverseHttp?.close(),
       manager.close(),

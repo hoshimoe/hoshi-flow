@@ -1,3 +1,4 @@
+import { version as flowVersion } from "../../package.json";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -6,16 +7,29 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import {
+  ClaudeSessionManager,
+  tryDeliverOfflineClaudePeerMessage,
+  type ClaudeAutoReplyPayload,
+} from "../claude/claudeSessionManager.js";
+import { OfflineCodexWakeHelper } from "../codex/offlineCodexWake.js";
+import {
   listAgyConversations,
   readAgyConversationTranscript,
   resolveAgyConversationId,
   resolveAgyLsConnection,
   tryDeliverOfflineAgyPeerMessage,
 } from "../shared/agyConversations.js";
+import {
+  listClaudeSessions,
+  readClaudeSessionTranscript,
+  resolveClaudeSessionId,
+} from "../shared/claudeSessions.js";
 import { StateStore, resolveSharedDataDir } from "../shared/stateStore.js";
 import type {
   DashboardSnapshot,
   PeerMessageKind,
+  ReasoningEffort,
+  SandboxMode,
   SessionPlatform,
   SessionRole,
   UiLocale,
@@ -151,10 +165,13 @@ async function forwardToLiveBridge(
 async function buildStandaloneDashboard(
   store: StateStore,
   env: NodeJS.ProcessEnv,
+  claudeManager?: ClaudeSessionManager,
 ): Promise<DashboardSnapshot> {
   const state = store.readState();
   const agyConversations = await listAgyConversations({ limit: 15, env, store }).catch(() => []);
+  const claudeSessions = listClaudeSessions({ limit: 15, env, store });
   const lsConn = resolveAgyLsConnection(env, store);
+  const claudeStatus = claudeManager?.getStatus();
   return {
     generatedAt: new Date().toISOString(),
     bridgeStatus: {
@@ -167,11 +184,16 @@ async function buildStandaloneDashboard(
       agyLsConnected: lsConn !== null,
       agyLsSource: lsConn?.source === "env" ? "mcp_env" : (lsConn?.source ?? null),
       agyLsAddress: lsConn?.lsAddress ?? null,
+      claudeWakeAvailable: claudeStatus?.available ?? false,
+      claudeBinary: claudeStatus?.binary ?? null,
+      claudeVersion: claudeStatus?.version ?? null,
+      claudeBinarySource: claudeStatus?.source ?? null,
       lastError: null,
     },
     roleBindings: state.roleBindings,
     sessions: [],
     agyConversations,
+    claudeSessions,
     pendingRequests: store.listPendingQuestions(true),
     inbox: state.inbox.slice(-60).reverse(),
     peers: store.listPeers(),
@@ -209,15 +231,143 @@ export function createClaudeDesktopMcpServer(options: ClaudeDesktopMcpOptions = 
     title: selfTitle,
   });
 
+  const offlineCodex = new OfflineCodexWakeHelper(store, env);
+  let claudeManager!: ClaudeSessionManager;
+
+  const deliverOfflineUnified = async (input: {
+    from: string;
+    fromLabel?: string;
+    to: string;
+    title: string;
+    message: string;
+    kind: PeerMessageKind;
+    priority: "normal" | "high";
+    workflowId?: string;
+    taskId?: string;
+    files?: string[];
+    artifacts?: string[];
+    replyToId?: string;
+    requiresReply?: boolean;
+    deliverLive?: boolean;
+    cwd?: string;
+    model?: string;
+    effort?: ReasoningEffort;
+    sandbox?: SandboxMode;
+    waitSeconds?: number;
+  }): Promise<Record<string, unknown>> => {
+    const trimmedTo = input.to.trim();
+    const offlineAgy = await tryDeliverOfflineAgyPeerMessage(
+      store,
+      {
+        from: input.from,
+        fromLabel: input.fromLabel,
+        to: trimmedTo,
+        kind: input.kind,
+        priority: input.priority,
+        title: input.title,
+        message: input.message,
+        workflowId: input.workflowId,
+        taskId: input.taskId,
+        files: input.files,
+        artifacts: input.artifacts,
+        replyToId: input.replyToId,
+        requiresReply: input.requiresReply,
+        deliverLive: input.deliverLive,
+        cwd: input.cwd,
+        model: input.model,
+        fallbackMode: "standalone_store",
+      },
+      env,
+    );
+    if (offlineAgy) {
+      return offlineAgy as unknown as Record<string, unknown>;
+    }
+
+    const isClaudeTarget =
+      /^claude(:|$)/i.test(trimmedTo) ||
+      /^new:claude$/i.test(trimmedTo) ||
+      Boolean(resolveClaudeSessionId(trimmedTo, env));
+    if (isClaudeTarget) {
+      const resolvedId = /^new:claude$/i.test(trimmedTo)
+        ? undefined
+        : resolveClaudeSessionId(trimmedTo, env);
+      const claudeTo = resolvedId ? `claude:${resolvedId}` : trimmedTo;
+      const offlineClaude = await tryDeliverOfflineClaudePeerMessage(
+        store,
+        {
+          ...input,
+          to: claudeTo,
+          fallbackMode: "standalone_store",
+        },
+        { env, manager: claudeManager },
+      );
+      return offlineClaude as unknown as Record<string, unknown>;
+    }
+
+    const offlineCodexRes = await offlineCodex.tryDeliver({
+      ...input,
+      to: trimmedTo,
+      fallbackMode: "standalone_store",
+    });
+    if (offlineCodexRes) {
+      return offlineCodexRes as unknown as Record<string, unknown>;
+    }
+
+    const msg = store.appendPeerMessage({
+      from: input.from,
+      fromLabel: input.fromLabel,
+      to: trimmedTo,
+      kind: input.kind,
+      priority: input.priority,
+      title: input.title,
+      message: input.message,
+      workflowId: input.workflowId,
+      taskId: input.taskId,
+      files: input.files,
+      artifacts: input.artifacts,
+      replyToId: input.replyToId,
+      requiresReply: input.requiresReply,
+      noAutoWake: input.deliverLive === false,
+      deliveryStatus: "queued",
+    });
+    return {
+      ok: true,
+      mode: "standalone_store",
+      message: msg,
+      delivery: "queued",
+      targetPeer: msg.to,
+    };
+  };
+
+  claudeManager = new ClaudeSessionManager(store, {
+    env,
+    onAutoReply: async (payload: ClaudeAutoReplyPayload) => {
+      await deliverOfflineUnified({
+        from: payload.fromSession,
+        fromLabel: payload.fromLabel,
+        to: payload.to,
+        title: payload.title,
+        message: payload.message,
+        kind: payload.kind,
+        priority: payload.priority,
+        workflowId: payload.workflowId,
+        taskId: payload.taskId,
+        replyToId: payload.replyToId,
+        requiresReply: false,
+        deliverLive: true,
+      });
+    },
+  });
+
   const server = new McpServer(
     {
       name: "hoshi-flow-claude",
-      version: "0.4.2",
+      version: flowVersion,
     },
     {
       instructions: [
-        `Hoshi Flow connects Claude Desktop (peer ID: "${selfPeerId}") with Antigravity (AGY / Gemini) conversations, OpenAI Codex sessions (dev/review/test), and other Claude Desktop sessions.`,
-        `Use send_peer_message / get_peer_messages to exchange messages, progress updates, and tasks across AGY (agy:<id>), Codex (codex:<id> or dev/review/test), Claude (${selfPeerId}), or workflow channels (workflow:<wfId>).`,
+        `Hoshi Flow connects Claude Desktop / Claude Code (peer ID: "${selfPeerId}") with Antigravity (AGY / Gemini) conversations, OpenAI Codex sessions (dev/review/test), and other Claude sessions with unified cross-platform auto-wake.`,
+        `Use send_peer_message / get_peer_messages to exchange messages, progress updates, and tasks across AGY (agy:<id> / new:agy), Codex (codex:<id> / dev / review / test / new:codex), Claude (${selfPeerId} / claude:<id> / new:claude), or workflow channels (workflow:<wfId>).`,
         "Use create_workflow / get_workflow / dispatch_workflow_task / update_workflow_task to coordinate multi-agent DAG workflows, or call open_bridge_panel to open the interactive Hoshi Flow MCP App console inline inside Claude Desktop.",
       ].join("\n"),
     },
@@ -269,7 +419,7 @@ export function createClaudeDesktopMcpServer(options: ClaudeDesktopMcpOptions = 
       const live = await forwardToLiveBridge(store, "app_get_dashboard_state", args, 10_000);
       const snapshot = live.forwarded
         ? (live.result as unknown as DashboardSnapshot)
-        : await buildStandaloneDashboard(store, env);
+        : await buildStandaloneDashboard(store, env, claudeManager);
       const text = [
         `Hoshi Flow Console (${selfPeerId}) — live hub: ${live.forwarded ? "connected" : "standalone local store"}`,
         `Codex sessions: ${snapshot.sessions.length} · AGY chats: ${snapshot.agyConversations.length} · Workflows: ${snapshot.workflows.length} · Peer messages: ${snapshot.peerMessages.length}`,
@@ -290,7 +440,7 @@ export function createClaudeDesktopMcpServer(options: ClaudeDesktopMcpOptions = 
     {
       title: "Send Peer Message / Task",
       description:
-        "Send a message, progress sync, task, blocker, or reply to Antigravity (agy:<id>), Codex (codex:<id> / dev / review / test / new:codex), Claude Desktop (claude:<id>), workflow:<wfId>, or broadcast.",
+        "Send a message, progress sync, task, blocker, or reply with automatic live wake to Antigravity (agy:<id> / new:agy), Codex (codex:<id> / dev / review / test / new:codex), Claude (claude:<id> / claude:desktop / new:claude), workflow:<wfId>, or broadcast.",
       inputSchema: {
         to: z.string().min(1),
         title: z.string().min(1),
@@ -331,38 +481,7 @@ export function createClaudeDesktopMcpServer(options: ClaudeDesktopMcpOptions = 
           structuredContent: { ...live.result, mode: "live_http" },
         };
       }
-      const offlineAgy = await tryDeliverOfflineAgyPeerMessage(
-        store,
-        {
-          from: payload.from_session,
-          fromLabel: payload.from_label,
-          to: args.to.trim(),
-          kind: (args.kind as PeerMessageKind | undefined) ?? "message",
-          priority:
-            args.priority ?? (args.kind === "blocker" || args.kind === "task" ? "high" : "normal"),
-          title: args.title,
-          message: args.message,
-          workflowId: args.workflow_id,
-          taskId: args.task_id,
-          files: args.files,
-          artifacts: args.artifacts,
-          replyToId: args.reply_to_id,
-          requiresReply: args.requires_reply,
-          deliverLive: args.deliver_live,
-          cwd: args.cwd,
-          model: args.model,
-          fallbackMode: "standalone_store",
-        },
-        env,
-      );
-      if (offlineAgy) {
-        return {
-          content: [{ type: "text", text: JSON.stringify(offlineAgy, null, 2) }],
-          structuredContent: offlineAgy as unknown as Record<string, unknown>,
-        };
-      }
-
-      const msg = store.appendPeerMessage({
+      const offlineRes = await deliverOfflineUnified({
         from: payload.from_session,
         fromLabel: payload.from_label,
         to: args.to.trim(),
@@ -377,19 +496,16 @@ export function createClaudeDesktopMcpServer(options: ClaudeDesktopMcpOptions = 
         artifacts: args.artifacts,
         replyToId: args.reply_to_id,
         requiresReply: args.requires_reply,
-        noAutoWake: args.deliver_live === false,
-        deliveryStatus: "queued",
+        deliverLive: args.deliver_live,
+        cwd: args.cwd,
+        model: args.model,
+        effort: args.effort as ReasoningEffort | undefined,
+        sandbox: args.sandbox as SandboxMode | undefined,
+        waitSeconds: args.wait_seconds,
       });
-      const fallback = {
-        ok: true,
-        mode: "standalone_store",
-        message: msg,
-        delivery: "queued",
-        targetPeer: msg.to,
-      };
       return {
-        content: [{ type: "text", text: JSON.stringify(fallback, null, 2) }],
-        structuredContent: fallback,
+        content: [{ type: "text", text: JSON.stringify(offlineRes, null, 2) }],
+        structuredContent: offlineRes,
       };
     },
   );
@@ -698,7 +814,7 @@ export function createClaudeDesktopMcpServer(options: ClaudeDesktopMcpOptions = 
       const live = await forwardToLiveBridge(store, "app_get_dashboard_state", args, 10_000);
       const snapshot = live.forwarded
         ? (live.result as unknown as DashboardSnapshot)
-        : await buildStandaloneDashboard(store, env);
+        : await buildStandaloneDashboard(store, env, claudeManager);
       return {
         content: [
           {
@@ -820,6 +936,39 @@ export function createClaudeDesktopMcpServer(options: ClaudeDesktopMcpOptions = 
     },
   );
 
+  // 11b. list_claude_sessions
+  server.registerTool(
+    "list_claude_sessions",
+    {
+      title: "List Claude Sessions",
+      description: "List local Claude Code / Claude Desktop shared sessions (claude:<uuid>) and registered Claude peers.",
+      inputSchema: {
+        limit: z.number().int().min(1).max(100).optional(),
+        search_term: z.string().optional(),
+      },
+    },
+    async (args) => {
+      const live = await forwardToLiveBridge(store, "list_claude_sessions", args, 8_000);
+      if (live.forwarded) {
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ...live.result, mode: "live_http" }, null, 2) }],
+          structuredContent: { ...live.result, mode: "live_http" },
+        };
+      }
+      const sessions = listClaudeSessions({
+        limit: args.limit ?? 20,
+        searchTerm: args.search_term,
+        env,
+        store,
+      });
+      const result = { mode: "local_disk", sessions };
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        structuredContent: result as Record<string, unknown>,
+      };
+    },
+  );
+
   // 12. get_session_context
   server.registerTool(
     "get_session_context",
@@ -851,12 +1000,33 @@ export function createClaudeDesktopMcpServer(options: ClaudeDesktopMcpOptions = 
           structuredContent: { ...packet, mode: "local_disk" } as unknown as Record<string, unknown>,
         };
       }
+      const claudeCandidateId =
+        resolveClaudeSessionId(args.session_ref, env) ??
+        store.getClaudeAliasBinding(
+          args.session_ref.trim().toLowerCase() === "claude"
+            ? "claude:desktop"
+            : args.session_ref.trim(),
+        )?.sessionId;
+      if (claudeCandidateId) {
+        const packet = readClaudeSessionTranscript(
+          claudeCandidateId,
+          args.turn_limit ?? 6,
+          env,
+          store,
+        );
+        if (packet) {
+          return {
+            content: [{ type: "text", text: packet.handoffSummaryText }],
+            structuredContent: { ...packet, mode: "local_disk" } as unknown as Record<string, unknown>,
+          };
+        }
+      }
       return {
         isError: true,
         content: [
           {
             type: "text",
-            text: `Hoshi Flow live hub is offline (${live.reason}) and no local AGY conversation matched "${args.session_ref}".`,
+            text: `Hoshi Flow live hub is offline (${live.reason}) and no local AGY or Claude session matched "${args.session_ref}".`,
           },
         ],
       };
@@ -1105,7 +1275,7 @@ export function createClaudeDesktopMcpServer(options: ClaudeDesktopMcpOptions = 
       const live = await forwardToLiveBridge(store, "app_get_dashboard_state", args, 10_000);
       const snapshot = live.forwarded
         ? (live.result as unknown as DashboardSnapshot)
-        : await buildStandaloneDashboard(store, env);
+        : await buildStandaloneDashboard(store, env, claudeManager);
       return {
         content: [{ type: "text", text: `Updated ${snapshot.sessions.length} sessions` }],
         structuredContent: snapshot as unknown as Record<string, unknown>,
@@ -1158,6 +1328,13 @@ export function createClaudeDesktopMcpServer(options: ClaudeDesktopMcpOptions = 
     },
   );
 
+  const origClose = server.close.bind(server);
+  server.close = async () => {
+    claudeManager.close();
+    await offlineCodex.close();
+    return origClose();
+  };
+
   return server;
 }
 
@@ -1165,4 +1342,10 @@ export async function runClaudeDesktopMcpServer(): Promise<void> {
   const server = createClaudeDesktopMcpServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  const shutdown = async () => {
+    await server.close().catch(() => undefined);
+    process.exit(0);
+  };
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
 }

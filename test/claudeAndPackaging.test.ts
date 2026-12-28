@@ -77,7 +77,7 @@ describe("Claude Desktop Peer Bus, MCP App Server & Release Packaging", () => {
         new JsonRpcStdioTransport({ command: process.execPath, args: ["-e", TINY_MOCK_CODEX] }),
     });
     const manager = new CodexSessionManager(client, store, dir);
-    const core = new BridgeCore(manager, { env: {} });
+    const core = new BridgeCore(manager, { env: { HOSHI_FLOW_DISABLE_CLAUDE_WAKE: "1" } });
 
     try {
       const sent = await core.sendPeerMessage({
@@ -139,11 +139,12 @@ describe("Claude Desktop Peer Bus, MCP App Server & Release Packaging", () => {
       // Auto-registers itself on startup.
       expect(store.readState().peers["claude:architect"]?.platform).toBe("claude");
 
-      // Exposes 23 tools including open_bridge_panel + get_bridge_inbox + MCP App ui:// resource.
+      // Exposes 24 tools including open_bridge_panel + list_claude_sessions + get_bridge_inbox + MCP App ui:// resource.
       const listed = await mcpClient.listTools();
       const byName = new Map(listed.tools.map((t) => [t.name, t]));
-      expect(byName.size).toBe(23);
+      expect(byName.size).toBe(24);
       expect(byName.has("open_bridge_panel")).toBe(true);
+      expect(byName.has("list_claude_sessions")).toBe(true);
       expect(byName.has("get_bridge_inbox")).toBe(true);
       expect(byName.has("send_peer_message")).toBe(true);
       expect(byName.has("create_workflow")).toBe(true);
@@ -239,6 +240,7 @@ describe("Claude Desktop Peer Bus, MCP App Server & Release Packaging", () => {
     const mcpbEntries = readZipEntries(claudeMcpb);
     expect(mcpbEntries.has("manifest.json")).toBe(true);
     expect(mcpbEntries.has("server/hoshi-flow-claude-mcp.mjs")).toBe(true);
+    expect(mcpbEntries.has("server/hoshi-flow-claude-hook.mjs")).toBe(true);
     expect(mcpbEntries.has("server/ui/app.html")).toBe(true);
     const manifest = JSON.parse(mcpbEntries.get("manifest.json")!.toString("utf8")) as Record<
       string,
@@ -274,7 +276,7 @@ describe("Claude Desktop Peer Bus, MCP App Server & Release Packaging", () => {
       .trim()
       .split(/\r?\n/)
       .filter(Boolean);
-    expect(lines).toHaveLength(3);
+    expect(lines).toHaveLength(4);
     for (const line of lines) {
       const [expectedHash, fileName] = line.split(/\s+/);
       const actualHash = crypto

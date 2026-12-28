@@ -1,3 +1,7 @@
+import { version as flowVersion } from "../../package.json";
+import { statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { readCodexVersion, resolveCodexBinary } from "../shared/codexBinary.js";
 import type {
@@ -14,6 +18,23 @@ import {
   type JsonRpcServerRequest,
   type ServerRequestHandler,
 } from "./jsonRpcTransport.js";
+
+// Compare file generations, never read, log or persist credentials. Atomic
+// replacements can keep both the length and last-write time unchanged.
+function authGeneration(home: string): string {
+  const stat = statSync(join(home, "auth.json"), { bigint: true, throwIfNoEntry: false });
+  if (!stat) return "absent";
+  if (!stat.isFile()) throw new Error("Codex auth.json is not a regular file.");
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+}
+
+export class CodexAuthChangedError extends Error {
+  constructor() {
+    super("Codex login changed. Retry after active work finishes and the login file is stable.");
+  }
+}
+
+const DISPATCH_METHODS = new Set(["thread/start", "thread/resume", "turn/start", "turn/steer", "review/start"]);
 
 export type ThreadSourceKind =
   | "cli"
@@ -45,6 +66,7 @@ export interface CodexThread {
   createdAt: number;
   updatedAt: number;
   status: { type: string; activeFlags?: string[] };
+  path?: string | null;
   source: unknown;
   ephemeral?: boolean;
   turns?: CodexTurn[];
@@ -129,6 +151,11 @@ export class CodexAppServerClient extends EventEmitter {
   private readonly options: AppServerClientOptions;
   private transport: JsonRpcStdioTransport | null = null;
   private initPromise: Promise<CodexInitializeResult> | null = null;
+  private authHome = process.env.CODEX_HOME?.trim() || join(homedir(), ".codex");
+  private generation: string | null = null;
+  private closed = false;
+  private dispatches = 0;
+  private pendingRpc = 0;
   private serverRequestHandler: ServerRequestHandler | null = null;
 
   public codexBinary: string | null = null;
@@ -139,6 +166,10 @@ export class CodexAppServerClient extends EventEmitter {
   constructor(options: AppServerClientOptions = {}) {
     super();
     this.options = options;
+  }
+
+  public get isDispatching(): boolean {
+    return this.dispatches > 0 || this.pendingRpc > 0 || this.initPromise !== null;
   }
 
   public get isConnected(): boolean {
@@ -157,19 +188,52 @@ export class CodexAppServerClient extends EventEmitter {
   }
 
   public async ensureConnected(): Promise<CodexInitializeResult> {
-    if (this.isConnected && this.initializeResult) {
-      return this.initializeResult;
-    }
-    if (this.initPromise) {
-      return this.initPromise;
-    }
+    if (this.closed) throw new Error("Codex app-server client closed");
+    if (this.initPromise) return this.initPromise;
+    if (this.isConnected && this.initializeResult) return this.initializeResult;
 
+    // A dispatch that lost its child must not continue on a new login.
+    if (this.dispatches) throw new CodexAuthChangedError();
     this.initPromise = this.connectInternal();
     try {
       return await this.initPromise;
     } finally {
       this.initPromise = null;
     }
+  }
+
+  // Keep the same child for the whole start/resume + turn sequence. Parallel
+  // dispatches may share a generation, but must never retire each other's child.
+  public async withCurrentLogin<T>(busy: () => boolean, run: () => Promise<T>): Promise<T> {
+    await this.ensureConnected();
+    if (this.initPromise) await this.initPromise;
+    if (this.generation !== authGeneration(this.authHome)) {
+      if (this.dispatches || this.pendingRpc || busy()) throw new CodexAuthChangedError();
+      const reconnect = this.replaceIdleChild();
+      this.initPromise = reconnect;
+      try {
+        await reconnect;
+      } finally {
+        this.initPromise = null;
+      }
+    }
+    this.checkLogin();
+    this.dispatches++;
+    try {
+      return await run();
+    } finally {
+      this.dispatches--;
+    }
+  }
+
+  private checkLogin(): void {
+    if (!this.isConnected || this.generation !== authGeneration(this.authHome)) throw new CodexAuthChangedError();
+  }
+
+  private async replaceIdleChild(): Promise<CodexInitializeResult> {
+    await this.retireChild();
+    if (this.closed) throw new Error("Codex app-server client closed");
+    return this.connectInternal();
   }
 
   private async connectInternal(): Promise<CodexInitializeResult> {
@@ -192,25 +256,28 @@ export class CodexAppServerClient extends EventEmitter {
     }
 
     transport.on("notification", (notif: JsonRpcNotification) => {
-      this.emit("notification", notif);
+      if (this.transport === transport) this.emit("notification", notif);
     });
 
     transport.on("error", (err: Error) => {
+      if (this.transport !== transport) return;
       this.lastError = err.message;
       this.emit("error", err);
     });
 
     transport.on("exit", (info: { code: number | null; signal: string | null; closedByClient: boolean }) => {
-      if (this.transport === transport) {
-        this.transport = null;
-        this.initializeResult = null;
-      }
+      if (this.transport !== transport) return;
+      this.transport = null;
+      this.initializeResult = null;
       if (!info.closedByClient) {
         this.lastError = `codex app-server exited unexpectedly (code=${info.code ?? "null"})`;
       }
       this.emit("disconnect", info);
     });
 
+    // Snapshot before spawn so a switch during initialize cannot be mistaken
+    // for credentials already loaded by this child.
+    const generation = authGeneration(this.authHome);
     transport.start();
     this.transport = transport;
 
@@ -221,7 +288,7 @@ export class CodexAppServerClient extends EventEmitter {
           clientInfo: {
             name: this.options.clientName ?? "hoshi-flow",
             title: "Hoshi Flow",
-            version: this.options.clientVersion ?? "0.2.0",
+            version: this.options.clientVersion ?? flowVersion,
           },
           capabilities: {
             experimentalApi: true,
@@ -231,6 +298,8 @@ export class CodexAppServerClient extends EventEmitter {
         15_000,
       );
       transport.notify("initialized");
+      this.authHome = initResult.codexHome || this.authHome;
+      this.generation = generation;
       this.initializeResult = initResult;
       this.lastError = null;
       return initResult;
@@ -249,7 +318,15 @@ export class CodexAppServerClient extends EventEmitter {
     if (!this.transport) {
       throw new Error("codex app-server transport unavailable");
     }
-    return this.transport.request<T>(method, params, timeoutMs);
+    // A login can also change while we await a thread ID or resolve a role.
+    // Reject before writing the RPC. Never replay an already submitted turn.
+    if (DISPATCH_METHODS.has(method)) this.checkLogin();
+    this.pendingRpc++;
+    try {
+      return await this.transport.request<T>(method, params, timeoutMs);
+    } finally {
+      this.pendingRpc--;
+    }
   }
 
   public async threadList(opts: ThreadListOptions = {}): Promise<{
@@ -443,10 +520,17 @@ export class CodexAppServerClient extends EventEmitter {
   }
 
   public async close(): Promise<void> {
+    this.closed = true;
+    await this.retireChild();
+    await this.initPromise?.catch(() => undefined);
+  }
+
+  private async retireChild(): Promise<void> {
     const transport = this.transport;
     this.transport = null;
     this.initializeResult = null;
     if (transport) {
+      this.emit("disconnect", { code: null, signal: null, closedByClient: true });
       await transport.close();
     }
   }

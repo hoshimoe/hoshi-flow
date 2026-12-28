@@ -133,12 +133,17 @@ npm run install:plugins
 
 *（`hoshi-build` 環境では `hoshi setup && hoshi test && hoshi run install-plugins` でも実行できます。）*
 
+### Codex のアカウント切り替えと更新
+
+AGY ブリッジは待機中に 5 秒ごと、またタスクの送信前に `CODEX_HOME/auth.json` のファイル情報を確認します。変更時にはトークンを読み取らずに Codex 子プロセスを再起動します。処理中の場合は終了後に再送してください。OS のキーチェーンだけを使う場合は手動の再起動が必要です。AGY の起動中に `npm run restart:agy` を実行すると、この MCP サーバーだけを再起動して新しいプロセスとバージョンを確認できます。進行中の処理が中断されることがあります。
+
+`npm run restart:agy -- --auto-update` で自動更新を有効にできます。AGY ブリッジは起動後と 6 時間ごとに GitHub の最新安定版を確認し、GitHub の SHA-256 と照合したうえで既存の AGY、Codex、Claude のランタイムを更新します。AGY はブリッジを再読み込みし、他のプロセスでは次回起動時に反映されます。`~/.hoshi-flow/auto-update.enabled` を削除すると無効になります。
+
 ---
 
 ## そのまま使える主な機能
 
-- **3 ツール横断＆同一ツール内の双方向連携**：`AGY ↔ Codex ↔ Claude Desktop` に加え、`AGY ↔ AGY`・`Codex ↔ Codex` も自然言語だけで連携。
-- **待機中 AGY の自動起動と新規作成**：Codex・Claude・別 AGY から既存の `agy:<id>` へ送ると自動で会話を起こし、新規 AGY 会話の立ち上げも自動実行。
+- **3 ツール横断＆全プラットフォーム自動起動**：`AGY ↔ Codex ↔ Claude Desktop / Code` に加え、`AGY ↔ AGY`・`Codex ↔ Codex`・`Claude ↔ Claude` も自然言語だけで連携。AGY（同梱 Sidecar／`agentapi`）、Claude（アクティブ待機またはローカル／Claude Desktop 同梱 Claude Code CLI＋フック）、Codex（App Server オンライン／オフライン直結）のすべてで待機中セッションを自動起動します。
 - **役割分離（`dev` / `review` / `test`）**：実装（`workspace-write`）とコードレビュー（`read-only`・既定 `gpt-6.2-astra / xhigh`）を独立コンテキストで運用。
 - **多段階ワークフローの自動リレー**：`feature_dev`・`bugfix`・`parallel_review` で前工程の成果と変更ファイルをまとめ、次工程へ自動通知。
 - **ローカル 4 言語コンソール**：外部通信ゼロで動作する MCP App パネル（日本語 / English / 繁體中文 / 简体中文）。
@@ -157,8 +162,8 @@ npm run install:plugins
 | `agy:<UUID または前方一致>` | 既存の AGY 会話 | 同梱 `peer-bus` Sidecar／`agentapi` で待機中会話を即時起動。未利用時はライフサイクル フックで自動注入。 |
 | `codex:<UUID または前方一致>` | 既存の Codex セッション | ライブ `turn/start`（実行中なら `turn/steer` で途中ガイド）。 |
 | `dev` / `review` / `test` | Codex ロール チャンネル | 割当済みセッションへ送信、未割当なら既定設定で新規起動。 |
-| `claude:desktop` / `claude:<id>` | Claude Desktop | 共有ピアバスへ登録し、取得または埋込 UI で即時確認。 |
-| `new:agy` / `new:codex` | 新規セッション作成 | 新しい AGY 会話または Codex セッションを自動起動。 |
+| `claude:desktop` / `claude:<id>` | Claude Desktop / Code | 待機中ポーリングへ即時配信、またはローカル／Claude Desktop 同梱 Claude Code CLI（`--session-id` / `--resume`）を自動起動し返信を自動返送（フックによるフォールバック付）。 |
+| `new:agy` / `new:codex` / `new:claude` | 新規セッション作成 | 新しい AGY 会話、Codex セッション、または Claude セッションを自動起動。 |
 | `workflow:<wfId>` / `broadcast` | ワークフロー／全体 | 参加者全員またはアクティブな全ピアへ同期。 |
 
 **Codex ロール既定値**（優先順位：今回指定 → モデル既定 → ロール既定 → 組み込み既定。`6astra`・`6.2astra`・`6.2sol` の短縮指定に対応）：
@@ -172,7 +177,7 @@ npm run install:plugins
 **MCP ツール**：
 - ピア通信：`send_peer_message`、`get_peer_messages`
 - ワークフロー：`create_workflow`、`get_workflow`、`dispatch_workflow_task`、`update_workflow_task`
-- セッション＆引継ぎ：`list_sessions`、`send_message`、`get_reply`、`interrupt_session`、`bind_role_session`、`list_agy_conversations`、`get_session_context`、`handoff_session`、`archive_session`、`unarchive_session`、`configure_model_defaults`、`respond_codex_request`
+- セッション＆引継ぎ：`list_sessions`、`send_message`、`get_reply`、`interrupt_session`、`bind_role_session`、`list_agy_conversations`、`list_claude_sessions`、`get_session_context`、`handoff_session`、`archive_session`、`unarchive_session`、`configure_model_defaults`、`respond_codex_request`
 - コンソール：`open_bridge_panel`
 
 </details>
@@ -187,7 +192,7 @@ npm run install:plugins
   - 単一バンドル UI（`default-src 'none'`）、外部通信ゼロ。
 - **CI と自動リリース**：
   - [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) が `ubuntu-latest` / `windows-latest`（Node 22）で `typecheck`・`build`・`test`・パッケージ検証を実行。
-  - [`.github/workflows/release.yml`](./.github/workflows/release.yml) はタグ push（例：`git tag v0.4.2 && git push origin v0.4.2`）で全 6 バンドル（`hoshi-flow-sidecar.mjs` 含む）をビルドし、`.zip`・`.mcpb`・`SHA256SUMS.txt` を自動公開します。
+  - [`.github/workflows/release.yml`](./.github/workflows/release.yml) はタグ push（例：`git tag v0.5.1 && git push origin v0.5.1`）で全 7 バンドル（`hoshi-flow-sidecar.mjs`・`hoshi-flow-claude-hook.mjs` 含む）をビルドし、`.zip`・`.mcpb`・`SHA256SUMS.txt` を自動公開します。
 
 </details>
 
